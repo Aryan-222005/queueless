@@ -12,6 +12,7 @@ import { FavouritesPage, HistoryPage, NotificationsPage, ProfilePage } from "./p
 import { StaffDashboard } from "./pages/StaffDashboard";
 import { AdminDashboard } from "./pages/AdminDashboard";
 import { RegisterOrgPage } from "./pages/RegisterOrgPage";
+import { ClaimVenuePage } from "./pages/ClaimVenuePage";
 import { NotFoundPage, UnauthorizedPage } from "./pages/ErrorPages";
 import { useAuthStore } from "./stores/auth";
 import { refreshAccessToken } from "./services/api";
@@ -57,6 +58,7 @@ export function App() {
             <Route path="/register" element={<RegisterPage />} />
             <Route path="/app" element={<HomePage />} />
             <Route path="/register-org" element={<RequireAuth><RegisterOrgPage /></RequireAuth>} />
+            <Route path="/claim-venue" element={<RequireAuth><ClaimVenuePage /></RequireAuth>} />
             <Route path="/token/:tokenId" element={<RequireAuth><ActiveTokenPage /></RequireAuth>} />
             <Route path="/history" element={<RequireAuth><HistoryPage /></RequireAuth>} />
             <Route path="/favourites" element={<RequireAuth><FavouritesPage /></RequireAuth>} />

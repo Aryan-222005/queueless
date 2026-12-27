@@ -8,7 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
-from app.api.v1 import admin, auth, discovery, me, staff, tokens
+from app.api.v1 import admin, auth, claims, discovery, me, staff, tokens
 from app.core.config import get_settings
 from app.core.db import SessionLocal, engine
 from app.core.errors import AppError, app_error_handler, unhandled_error_handler, validation_error_handler
@@ -70,7 +70,7 @@ async def request_log(request: Request, call_next):
     return response
 
 
-for r in (auth.router, discovery.router, tokens.router, me.router, staff.router, admin.router):
+for r in (auth.router, discovery.router, claims.router, tokens.router, me.router, staff.router, admin.router):
     app.include_router(r, prefix="/api/v1")
 app.include_router(ws_router)
 

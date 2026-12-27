@@ -1,4 +1,4 @@
-const CACHE = "queueless-static-v2";
+const CACHE = "queueless-static-v3";
 const SHELL = ["/offline.html", "/icon.svg", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {

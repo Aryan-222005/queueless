@@ -14,9 +14,9 @@ import {
 } from "lucide-react";
 import { api, ApiError } from "../services/api";
 import { useQueueSocket } from "../services/ws";
-import { ArrivalStatusBanner, TokenStatusBadge } from "../components/StatusBadge";
+import { ArrivalPlanBanner, TokenStatusBadge } from "../components/StatusBadge";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { calculateArrival, formatClock, formatDistance, formatDuration } from "../features/arrival/arrival";
+import { calculateArrivalPlan, formatClock, formatDistance, formatDuration, osmDirectionsUrl } from "../features/arrival/arrival";
 import { useLocationStore } from "../stores/location";
 import type { MetaResponse, RouteEstimate, TokenView } from "../types/api";
 
@@ -32,6 +32,7 @@ export function ActiveTokenPage() {
     globalLoc ? { lat: globalLoc.lat, lng: globalLoc.lng } : null
   );
   const [profile, setProfile] = useState<"driving" | "walking" | "cycling">("driving");
+  const [safetyBufferMin, setSafetyBufferMin] = useState<number>(5);
   const [routeData, setRouteData] = useState<RouteEstimate | null>(null);
   const [routeLoading, setRouteLoading] = useState(false);
   const [locNotice, setLocNotice] = useState<string | null>(null);
@@ -151,11 +152,24 @@ export function ActiveTokenPage() {
     : null;
   const routeStale = routeAgeMin !== null && routeAgeMin >= 5 && parsedManual === null;
 
-  // Instant local arrival calculation on every queue/time change
+  // Keep origin synced if user updates/confirms location from navbar
+  useEffect(() => {
+    if (globalLoc) {
+      setOrigin({ lat: globalLoc.lat, lng: globalLoc.lng });
+    }
+  }, [globalLoc]);
+
+  // Instant local arrival calculation on every queue/time/safety-buffer change
   const arrival = useMemo(() => {
     if (!token || token.status !== "WAITING") return null;
-    return calculateArrival(nowTick, token.estimated_wait_minutes, effectiveTravelMin, token.queue.check_in_buffer);
-  }, [token, nowTick, effectiveTravelMin]);
+    return calculateArrivalPlan(
+      nowTick,
+      token.estimated_wait_minutes,
+      effectiveTravelMin,
+      token.queue.check_in_buffer,
+      safetyBufferMin
+    );
+  }, [token, nowTick, effectiveTravelMin, safetyBufferMin]);
 
   const requestLocation = () => {
     setLocNotice(null);
@@ -227,9 +241,7 @@ export function ActiveTokenPage() {
   const allowLateReq = token.organization.late_policy?.allow_extension_requests !== false;
   const maxExt = token.organization.late_policy?.max_extension_minutes ?? 15;
   const externalMapUrl = token.destination
-    ? `https://www.openstreetmap.org/directions?to=${token.destination.latitude}%2C${token.destination.longitude}${
-        origin ? `&from=${origin.lat}%2C${origin.lng}` : ""
-      }`
+    ? osmDirectionsUrl(origin, { lat: token.destination.latitude, lng: token.destination.longitude }, profile)
     : null;
 
   return (
@@ -326,35 +338,69 @@ export function ActiveTokenPage() {
               </p>
             )}
 
-            {/* 3. Departure & reporting times */}
+            {/* 3. Departure & reporting times (with travel safety buffer — not live traffic) */}
             {arrival && (
               <div className="space-y-3">
-                <ArrivalStatusBanner status={arrival.status} message={arrival.message} />
+                <ArrivalPlanBanner status={arrival.status} message={arrival.message} />
 
-                {arrival.expectedServiceAt && (
-                  <div className="grid grid-cols-3 gap-3 rounded-lg border border-slate-200 p-3.5 text-center">
-                    <div>
-                      <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Leave by</p>
-                      <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.leaveBy, tz)}</p>
-                    </div>
-                    <div className="border-x border-slate-100">
-                      <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Report by</p>
-                      <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.reportBy, tz)}</p>
-                    </div>
-                    <div>
-                      <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Expected turn</p>
-                      <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.expectedServiceAt, tz)}</p>
-                    </div>
+                <div className="grid grid-cols-3 gap-3 rounded-lg border border-slate-200 p-3.5 text-center">
+                  <div>
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Leave by</p>
+                    <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.leaveBy, tz)}</p>
                   </div>
-                )}
+                  <div className="border-x border-slate-100">
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Report by</p>
+                    <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.reportBy, tz)}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Expected turn</p>
+                    <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.expectedServiceAt, tz)}</p>
+                  </div>
+                </div>
 
-                <p className="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <span>Check-in buffer: {token.queue.check_in_buffer} min</span>
-                  {arrival.bufferMinutes != null && (
-                    <span>· Available buffer: {Math.round(arrival.bufferMinutes)} min</span>
-                  )}
-                  <span>· All wait and arrival times are estimates.</span>
-                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs text-slate-600 rounded-lg bg-slate-50 p-3">
+                  <div>
+                    <span className="text-slate-500 block">Base travel</span>
+                    <strong className="text-navy-900">{formatDuration(arrival.baseTravelMinutes)}</strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Adjusted (+{arrival.safetyBufferMinutes}m buffer)</span>
+                    <strong className="text-navy-900">{formatDuration(arrival.adjustedTravelMinutes)}</strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Check-in buffer</span>
+                    <strong className="text-navy-900">{arrival.checkInBufferMinutes} min</strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">
+                      {arrival.potentialLatenessMinutes != null ? "Potential lateness" : "Until departure"}
+                    </span>
+                    <strong className={arrival.potentialLatenessMinutes != null ? "text-red-700" : "text-navy-900"}>
+                      {arrival.potentialLatenessMinutes != null
+                        ? `+${formatDuration(arrival.potentialLatenessMinutes)}`
+                        : arrival.timeUntilDepartureMinutes != null
+                        ? formatDuration(arrival.timeUntilDepartureMinutes)
+                        : "—"}
+                    </strong>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                  <label className="inline-flex items-center gap-1.5">
+                    <span>Travel safety buffer:</span>
+                    <select
+                      aria-label="Travel safety buffer"
+                      value={safetyBufferMin}
+                      onChange={(e) => setSafetyBufferMin(Number(e.target.value))}
+                      className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs text-navy-900"
+                    >
+                      {[0, 5, 10, 15, 20].map((m) => (
+                        <option key={m} value={m}>+{m} min</option>
+                      ))}
+                    </select>
+                  </label>
+                  <span>Buffered OSRM estimate — does not include live traffic.</span>
+                </div>
               </div>
             )}
           </>

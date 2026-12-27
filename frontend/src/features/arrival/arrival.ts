@@ -148,3 +148,149 @@ export function formatDistance(meters?: number | null): string {
   if (meters < 1000) return `${Math.round(meters)} m`;
   return `${(meters / 1000).toFixed(1)} km`;
 }
+
+export type ArrivalPlanStatus =
+  | "SAFE_TO_WAIT"
+  | "PREPARE_TO_LEAVE"
+  | "LEAVE_NOW"
+  | "POTENTIALLY_LATE"
+  | "ROUTING_UNAVAILABLE"
+  | "QUEUE_UNAVAILABLE";
+
+export interface ArrivalPlan {
+  status: ArrivalPlanStatus;
+  label: string;
+  queueWaitMinutes: number | null;
+  baseTravelMinutes: number | null;
+  safetyBufferMinutes: number;
+  adjustedTravelMinutes: number | null;
+  checkInBufferMinutes: number;
+  expectedServiceAt: Date | null;
+  reportBy: Date | null;
+  leaveBy: Date | null;
+  timeUntilDepartureMinutes: number | null;
+  potentialLatenessMinutes: number | null;
+  message: string;
+}
+
+export const PLAN_STATUS_LABELS: Record<ArrivalPlanStatus, string> = {
+  SAFE_TO_WAIT: "Safe to wait",
+  PREPARE_TO_LEAVE: "Prepare to leave",
+  LEAVE_NOW: "Leave now",
+  POTENTIALLY_LATE: "Potentially late",
+  ROUTING_UNAVAILABLE: "Routing unavailable",
+  QUEUE_UNAVAILABLE: "Queue estimate unavailable",
+};
+
+/**
+ * Phase 8.2 Smart Arrival Assistant calculation:
+ *   Adjusted travel = baseTravel + travelSafetyBuffer
+ *   Reporting deadline = expectedServiceAt - checkInBuffer
+ *   Recommended departure = reportingDeadline - adjustedTravel
+ * Note: Travel safety buffer accounts for non-traffic-aware OSRM estimates; never claims live traffic.
+ */
+export function calculateArrivalPlan(
+  now: Date,
+  queueMinutes: number | null,
+  baseTravelMinutes: number | null,
+  checkInBufferMinutes = 5,
+  safetyBufferMinutes = 5
+): ArrivalPlan {
+  const safety = Math.max(safetyBufferMinutes, 0);
+  const checkin = Math.max(checkInBufferMinutes, 0);
+  const ms = (min: number) => min * 60_000;
+
+  if (queueMinutes === null || queueMinutes < 0) {
+    const adj = baseTravelMinutes !== null && baseTravelMinutes >= 0 ? baseTravelMinutes + safety : null;
+    return {
+      status: "QUEUE_UNAVAILABLE",
+      label: PLAN_STATUS_LABELS.QUEUE_UNAVAILABLE,
+      queueWaitMinutes: null,
+      baseTravelMinutes,
+      safetyBufferMinutes: safety,
+      adjustedTravelMinutes: adj,
+      checkInBufferMinutes: checkin,
+      expectedServiceAt: null,
+      reportBy: null,
+      leaveBy: null,
+      timeUntilDepartureMinutes: null,
+      potentialLatenessMinutes: null,
+      message: "Queue waiting-time estimate is currently unavailable. Your place in line is still tracked.",
+    };
+  }
+
+  const expectedServiceAt = new Date(now.getTime() + ms(queueMinutes));
+  const reportBy = new Date(expectedServiceAt.getTime() - ms(checkin));
+
+  if (baseTravelMinutes === null || baseTravelMinutes < 0) {
+    return {
+      status: "ROUTING_UNAVAILABLE",
+      label: PLAN_STATUS_LABELS.ROUTING_UNAVAILABLE,
+      queueWaitMinutes: queueMinutes,
+      baseTravelMinutes: null,
+      safetyBufferMinutes: safety,
+      adjustedTravelMinutes: null,
+      checkInBufferMinutes: checkin,
+      expectedServiceAt,
+      reportBy,
+      leaveBy: null,
+      timeUntilDepartureMinutes: null,
+      potentialLatenessMinutes: null,
+      message: "Travel route estimate is unavailable. Enter a manual travel duration or pick a starting point.",
+    };
+  }
+
+  const adjustedTravelMinutes = baseTravelMinutes + safety;
+  const leaveBy = new Date(reportBy.getTime() - ms(adjustedTravelMinutes));
+  const remaining = (leaveBy.getTime() - now.getTime()) / 60_000;
+
+  let status: ArrivalPlanStatus;
+  let potentialLatenessMinutes: number | null = null;
+  let message: string;
+
+  if (remaining < 0) {
+    status = "POTENTIALLY_LATE";
+    potentialLatenessMinutes = Math.abs(remaining);
+    message = `You may arrive about ${formatDuration(potentialLatenessMinutes)} after your recommended reporting deadline (buffered estimate; does not include live traffic).`;
+  } else if (remaining < 2) {
+    status = "LEAVE_NOW";
+    message = "Leave now to preserve your check-in and travel safety buffers.";
+  } else if (remaining < 10) {
+    status = "PREPARE_TO_LEAVE";
+    message = `Prepare to leave in ${formatDuration(remaining)}.`;
+  } else {
+    status = "SAFE_TO_WAIT";
+    message = `Safe to wait. Recommended departure in ${formatDuration(remaining)}.`;
+  }
+
+  return {
+    status,
+    label: PLAN_STATUS_LABELS[status],
+    queueWaitMinutes: queueMinutes,
+    baseTravelMinutes,
+    safetyBufferMinutes: safety,
+    adjustedTravelMinutes,
+    checkInBufferMinutes: checkin,
+    expectedServiceAt,
+    reportBy,
+    leaveBy,
+    timeUntilDepartureMinutes: remaining,
+    potentialLatenessMinutes,
+    message,
+  };
+}
+
+export function osmDirectionsUrl(
+  origin: { lat: number; lng: number } | null,
+  dest: { lat: number; lng: number },
+  profile: "driving" | "walking" | "cycling"
+): string {
+  const engine =
+    profile === "walking"
+      ? "fossgis_osrm_foot"
+      : profile === "cycling"
+      ? "fossgis_osrm_bike"
+      : "fossgis_osrm_car";
+  const route = origin ? `${origin.lat},${origin.lng};${dest.lat},${dest.lng}` : `;${dest.lat},${dest.lng}`;
+  return `https://www.openstreetmap.org/directions?engine=${engine}&route=${encodeURIComponent(route)}`;
+}

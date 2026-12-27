@@ -25,7 +25,7 @@ import { useAuthStore } from "../stores/auth";
 import { useLocationStore } from "../stores/location";
 import { IndustryIcon } from "../components/Brand";
 import { TokenStatusBadge } from "../components/StatusBadge";
-import { formatDistance, formatDuration, preBookingWarning } from "../features/arrival/arrival";
+import { formatDistance, formatDuration, osmDirectionsUrl, preBookingWarning } from "../features/arrival/arrival";
 import type {
   DiscoveryPlace,
   MetaResponse,
@@ -37,15 +37,28 @@ import type {
 } from "../types/api";
 
 const DiscoveryMap = lazy(() => import("../components/DiscoveryMap"));
+const RouteMap = lazy(() => import("../features/arrival/RouteMap"));
 
 const CATEGORIES = [
   { key: "", label: "All", accent: "border-slate-200 bg-white text-slate-700" },
-  { key: "HOSPITAL", label: "Hospitals", accent: "border-rose-200/70 bg-rose-50/40 text-rose-900" },
+  { key: "HEALTHCARE", label: "Healthcare", accent: "border-rose-200/70 bg-rose-50/40 text-rose-900" },
   { key: "BANK", label: "Banks", accent: "border-blue-200/70 bg-blue-50/40 text-blue-900" },
-  { key: "UNIVERSITY", label: "Universities", accent: "border-indigo-200/70 bg-indigo-50/40 text-indigo-900" },
+  { key: "EDUCATION", label: "Education", accent: "border-indigo-200/70 bg-indigo-50/40 text-indigo-900" },
   { key: "GOVERNMENT", label: "Government", accent: "border-amber-200/70 bg-amber-50/40 text-amber-900" },
   { key: "OFFICE", label: "Offices", accent: "border-teal-200/70 bg-teal-50/40 text-teal-900" },
 ];
+
+const SUBCATEGORIES: Record<string, string[]> = {
+  HEALTHCARE: ["Hospitals", "Clinics", "Diagnostic centres", "Dental clinics", "Eye care centres", "Pharmacies"],
+  EDUCATION: ["Universities", "Colleges", "Schools", "Administrative offices"],
+  GOVERNMENT: ["Government offices", "Courts", "Public post offices", "Municipal offices", "Citizen service centres"],
+};
+
+type PlaceSort = "road_distance" | "travel_time" | "straight_line" | "name";
+
+function normName(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
 
 export function HomePage() {
   const { user, pendingQueueId, setPendingQueueId } = useAuthStore();
@@ -54,9 +67,10 @@ export function HomePage() {
   const qc = useQueryClient();
 
   const [category, setCategory] = useState("");
+  const [subcategory, setSubcategory] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [sort, setSort] = useState<"distance" | "wait" | "name">(location ? "distance" : "name");
+  const [placeSort, setPlaceSort] = useState<PlaceSort>("road_distance");
   const [viewMode, setViewMode] = useState<"list" | "map">("list");
   const [selectedQueueId, setSelectedQueueId] = useState<string | null>(pendingQueueId);
   const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null);
@@ -64,12 +78,13 @@ export function HomePage() {
   const [routePreviews, setRoutePreviews] = useState<Record<string, RouteEstimate>>({});
   const [routeLoadingKey, setRouteLoadingKey] = useState<string | null>(null);
   const idemKeyRef = useRef<string | null>(null);
+  const routeAbortRef = useRef<AbortController | null>(null);
 
-  // Clear cached route previews whenever confirmed coordinates or travel mode change
+  // Clear cached route previews & abort in-flight route fetches when location or travel mode changes
   useEffect(() => {
+    routeAbortRef.current?.abort();
     setRoutePreviews({});
-    if (location && sort === "name") setSort("distance");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setRouteLoadingKey(null);
   }, [location?.lat, location?.lng, revision, travelMode]);
 
   useEffect(() => {
@@ -79,20 +94,20 @@ export function HomePage() {
 
   const { data: meta } = useQuery({
     queryKey: ["meta"],
-    queryFn: () => api<MetaResponse>("/meta"),
+    queryFn: ({ signal }) => api<MetaResponse>("/meta", { signal }),
     staleTime: 5 * 60_000,
   });
 
   const { data: activeData } = useQuery({
     queryKey: ["tokens-active"],
-    queryFn: () => api<{ items: TokenView[] }>("/tokens/active"),
+    queryFn: ({ signal }) => api<{ items: TokenView[] }>("/tokens/active", { signal }),
     enabled: Boolean(user),
     refetchInterval: 20_000,
   });
 
   const { data: shortcuts } = useQuery({
     queryKey: ["shortcuts"],
-    queryFn: () => api<{ favourites: ShortcutItem[]; recent: ShortcutItem[] }>("/me/shortcuts"),
+    queryFn: ({ signal }) => api<{ favourites: ShortcutItem[]; recent: ShortcutItem[] }>("/me/shortcuts", { signal }),
     enabled: Boolean(user),
   });
 
@@ -100,18 +115,23 @@ export function HomePage() {
     const p = new URLSearchParams();
     if (category) p.set("type", category);
     if (debouncedQuery) p.set("q", debouncedQuery);
-    p.set("sort", location ? sort : sort === "distance" ? "name" : sort);
+    p.set("sort", location ? (placeSort === "name" ? "name" : "distance") : "name");
     if (location) {
       p.set("lat", String(location.lat));
       p.set("lng", String(location.lng));
     }
     if (demoMode) p.set("include_demo", "true");
     return p.toString();
-  }, [category, debouncedQuery, sort, location, demoMode]);
+  }, [category, debouncedQuery, placeSort, location, demoMode]);
 
-  const { data: orgsData, isLoading: orgsLoading, error: orgsError } = useQuery({
+  const {
+    data: orgsData,
+    isLoading: orgsLoading,
+    isFetching: orgsFetching,
+    error: orgsError,
+  } = useQuery({
     queryKey: ["organizations", orgParams, revision],
-    queryFn: () => api<{ items: OrganizationItem[] }>(`/organizations?${orgParams}`),
+    queryFn: ({ signal }) => api<{ items: OrganizationItem[] }>(`/organizations?${orgParams}`, { signal }),
   });
 
   const placesParams = useMemo(() => {
@@ -122,15 +142,21 @@ export function HomePage() {
       radius_m: "6000",
     });
     if (category) p.set("type", category);
+    if (subcategory) p.set("subcategory", subcategory);
     if (debouncedQuery) p.set("q", debouncedQuery);
     if (revision > 0) p.set("fresh", "true");
     return p.toString();
-  }, [location, category, debouncedQuery, revision]);
+  }, [location, category, subcategory, debouncedQuery, revision]);
 
-  const { data: placesData, isLoading: placesLoading } = useQuery({
+  const {
+    data: placesData,
+    isLoading: placesLoading,
+    isFetching: placesFetching,
+    error: placesError,
+  } = useQuery({
     queryKey: ["nearby-places", placesParams, revision],
-    queryFn: () =>
-      api<{ available: boolean; reason?: string; items: DiscoveryPlace[] }>(`/places/nearby?${placesParams}`),
+    queryFn: ({ signal }) =>
+      api<{ available: boolean; reason?: string; items: DiscoveryPlace[] }>(`/places/nearby?${placesParams}`, { signal }),
     enabled: Boolean(placesParams),
     staleTime: 2 * 60_000,
   });
@@ -189,6 +215,9 @@ export function HomePage() {
 
   const loadRoutePreview = async (key: string, destLat: number, destLng: number, mode = travelMode) => {
     if (!location) return;
+    routeAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    routeAbortRef.current = ctrl;
     setRouteLoadingKey(key);
     try {
       const res = await api<RouteEstimate>("/routing/preview", {
@@ -200,13 +229,24 @@ export function HomePage() {
           dest_lng: destLng,
           profile: mode,
         },
+        signal: ctrl.signal,
       });
       setRoutePreviews((prev) => ({ ...prev, [key]: res }));
-    } catch {
+    } catch (err: any) {
+      if (err?.name === "AbortError") return;
       setRoutePreviews((prev) => ({ ...prev, [key]: { available: false, reason: "network_error" } }));
     } finally {
-      setRouteLoadingKey(null);
+      setRouteLoadingKey((cur) => (cur === key ? null : cur));
     }
+  };
+
+  const handleClaimVenue = (place: DiscoveryPlace) => {
+    try {
+      window.sessionStorage.setItem("queueless_pending_claim_place", JSON.stringify(place));
+    } catch {
+      // ignore
+    }
+    navigate("/claim-venue", { state: { place } });
   };
 
   useEffect(() => {
@@ -216,9 +256,56 @@ export function HomePage() {
   }, [user, pendingQueueId]);
 
   const activeTokens = activeData?.items || [];
-  const organizations = orgsData?.items || [];
-  const places = placesData?.items || [];
+  const organizations = useMemo(() => orgsData?.items || [], [orgsData?.items]);
+
+  // Prefer verified participating venues over duplicate discovery-only OSM records
+  const rawPlaces = useMemo(() => {
+    const verified = organizations.filter((o) => !o.is_demo);
+    const verifiedOsmIds = new Set(verified.map((o) => o.osm_id).filter(Boolean));
+    const verifiedNames = new Set(verified.map((o) => normName(o.name)));
+    return (placesData?.items || []).filter((p) => {
+      if (verifiedOsmIds.has(p.osm_id)) return false;
+      if (verifiedNames.has(normName(p.name))) return false;
+      return true;
+    });
+  }, [placesData?.items, organizations]);
+
+  const hasAnyRoadEstimate = useMemo(
+    () => rawPlaces.some((p) => routePreviews[p.osm_id]?.available),
+    [rawPlaces, routePreviews]
+  );
+
+  const places = useMemo(() => {
+    const list = [...rawPlaces];
+    if (placeSort === "name") {
+      list.sort((a, b) => a.name.localeCompare(b.name));
+    } else if (placeSort === "straight_line") {
+      list.sort((a, b) => a.straight_line_distance_m - b.straight_line_distance_m);
+    } else if (placeSort === "travel_time") {
+      list.sort((a, b) => {
+        const ra = routePreviews[a.osm_id];
+        const rb = routePreviews[b.osm_id];
+        const da = ra?.available && ra.duration_s != null ? ra.duration_s : Infinity;
+        const db = rb?.available && rb.duration_s != null ? rb.duration_s : Infinity;
+        if (da !== db) return da - db;
+        return a.straight_line_distance_m - b.straight_line_distance_m;
+      });
+    } else {
+      // road_distance (falls back to straight-line where road route not yet fetched)
+      list.sort((a, b) => {
+        const ra = routePreviews[a.osm_id];
+        const rb = routePreviews[b.osm_id];
+        const da = ra?.available && ra.distance_m != null ? ra.distance_m : Infinity;
+        const db = rb?.available && rb.distance_m != null ? rb.distance_m : Infinity;
+        if (da !== db) return da - db;
+        return a.straight_line_distance_m - b.straight_line_distance_m;
+      });
+    }
+    return list;
+  }, [rawPlaces, placeSort, routePreviews]);
+
   const activeRouteGeometry = selectedPlaceId ? routePreviews[selectedPlaceId]?.geometry || null : null;
+  const subcatOptions = SUBCATEGORIES[category] || [];
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-6 space-y-6">
@@ -275,7 +362,6 @@ export function HomePage() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {/* List / Map toggle */}
             <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5" role="group" aria-label="View mode">
               <button
                 type="button"
@@ -297,7 +383,6 @@ export function HomePage() {
               </button>
             </div>
 
-            {/* Explicit Demo Mode toggle */}
             <button
               type="button"
               onClick={() => setDemoMode(!demoMode)}
@@ -322,7 +407,7 @@ export function HomePage() {
           </div>
         </div>
 
-        {/* Search + Sort + Travel Mode */}
+        {/* Search + Sort */}
         <div className="flex flex-col sm:flex-row gap-2.5">
           <div className="relative flex-1">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -330,24 +415,25 @@ export function HomePage() {
               type="search"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Search hospitals, banks, offices, doctors, or services…"
+              placeholder="Search hospitals, clinics, pharmacies, banks, colleges, offices…"
               aria-label="Search services"
               className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-9 pr-3 text-sm text-navy-900 placeholder:text-slate-400"
             />
           </div>
           <select
-            value={sort}
-            onChange={(e) => setSort(e.target.value as any)}
-            aria-label="Sort organizations"
+            value={placeSort}
+            onChange={(e) => setPlaceSort(e.target.value as PlaceSort)}
+            aria-label="Sort establishments"
             className="rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-700"
           >
-            <option value="distance">Sort: Nearest</option>
-            <option value="wait">Sort: Shortest wait</option>
-            <option value="name">Sort: Name</option>
+            <option value="road_distance">Sort: Nearest by road distance</option>
+            <option value="travel_time">Sort: Shortest travel time</option>
+            <option value="straight_line">Sort: Straight-line distance</option>
+            <option value="name">Sort: Name (A–Z)</option>
           </select>
         </div>
 
-        {/* Category cards (Interaction 1) */}
+        {/* 6 Main Categories (Interaction 1) */}
         <div className="grid grid-cols-3 sm:grid-cols-6 gap-2" role="tablist" aria-label="Organization categories">
           {CATEGORIES.map((c) => {
             const active = category === c.key;
@@ -357,7 +443,10 @@ export function HomePage() {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setCategory(c.key)}
+                onClick={() => {
+                  setCategory(c.key);
+                  setSubcategory("");
+                }}
                 className={`flex flex-col items-center justify-center gap-1 rounded-xl border px-2.5 py-2.5 text-xs font-medium transition-all ${
                   active ? "border-navy-900 bg-navy-900 text-white shadow-sm" : `${c.accent} hover:border-slate-300`
                 }`}
@@ -368,6 +457,37 @@ export function HomePage() {
             );
           })}
         </div>
+
+        {/* Contextual subcategories (optional filter — never adds mandatory booking clicks) */}
+        {subcatOptions.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5" aria-label="Subcategories">
+            <button
+              type="button"
+              onClick={() => setSubcategory("")}
+              className={`rounded-full border px-3 py-1 text-xs font-medium ${
+                subcategory === ""
+                  ? "border-teal-700 bg-teal-700 text-white"
+                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+              }`}
+            >
+              All {CATEGORIES.find((c) => c.key === category)?.label}
+            </button>
+            {subcatOptions.map((sub) => (
+              <button
+                key={sub}
+                type="button"
+                onClick={() => setSubcategory(subcategory === sub ? "" : sub)}
+                className={`rounded-full border px-3 py-1 text-xs font-medium ${
+                  subcategory === sub
+                    ? "border-teal-700 bg-teal-700 text-white"
+                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                }`}
+              >
+                {sub}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Quick repeat: Favourites + Recent */}
@@ -408,8 +528,8 @@ export function HomePage() {
       )}
 
       {/* MAP VIEW */}
-      {viewMode === "map" && (
-        location ? (
+      {viewMode === "map" &&
+        (location ? (
           <Suspense fallback={<div className="h-[420px] rounded-xl bg-slate-100 animate-pulse" />}>
             <DiscoveryMap
               userLocation={location}
@@ -430,8 +550,7 @@ export function HomePage() {
               Detect or pick my location
             </button>
           </div>
-        )
-      )}
+        ))}
 
       {/* LIST VIEW */}
       {viewMode === "list" && (
@@ -439,18 +558,21 @@ export function HomePage() {
           {/* SECTION A: Participating Verified Partners (+ Demo venues when Demo Mode is ON) */}
           <section className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-semibold text-navy-900">
-                  {demoMode ? "Live-booking venues (includes Demo Mode)" : "Verified participating venues"}
-                </h2>
-                <p className="text-xs text-slate-500">
-                  {demoMode
-                    ? "Fictional demo venues are explicitly badged and use simulated queues for testing."
-                    : "Verified organizations with live staff-managed queues and remote token booking."}
-                </p>
+              <div className="flex items-center gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-navy-900 flex items-center gap-1.5">
+                    {demoMode ? "Live-booking venues (includes Demo Mode)" : "Verified participating venues"}
+                    {orgsFetching && !orgsLoading && <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-700" />}
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    {demoMode
+                      ? "Fictional demo venues are explicitly badged and use simulated queues for testing."
+                      : "Verified organizations with live staff-managed queues and remote token booking."}
+                  </p>
+                </div>
               </div>
               <Link to="/register-org" className="text-xs font-medium text-teal-700 hover:underline">
-                Register an organization →
+                Register new organization →
               </Link>
             </div>
 
@@ -458,7 +580,7 @@ export function HomePage() {
               <div className="h-32 animate-pulse rounded-xl border border-slate-200 bg-white" />
             ) : orgsError ? (
               <div className="rounded-xl border border-red-200 bg-white p-4 text-sm text-red-700">
-                Could not load participating venues.
+                Could not load participating venues. Please try again.
               </div>
             ) : organizations.length === 0 ? (
               <div className="rounded-xl border border-slate-200 bg-white p-5 flex flex-wrap items-center justify-between gap-3">
@@ -467,7 +589,7 @@ export function HomePage() {
                     No verified QueueLess partner venues match this filter yet
                   </p>
                   <p className="text-xs text-slate-500">
-                    Browse real nearby OpenStreetMap establishments below, register your organization, or turn on Demo Mode to test live booking.
+                    Browse real OpenStreetMap establishments below, claim your venue, or enable Demo Mode to test live booking.
                   </p>
                 </div>
                 <button
@@ -513,13 +635,14 @@ export function HomePage() {
                             <span className="inline-flex items-center gap-1">
                               <MapPin className="h-3.5 w-3.5 shrink-0" /> {org.locality || org.address}
                             </span>
-                            {org.straight_line_distance_m != null && (
-                              <span>· {formatDistance(org.straight_line_distance_m)} straight-line</span>
-                            )}
-                            {travelMin != null && (
+                            {orgRoute?.available && orgRoute.distance_m != null && travelMin != null ? (
                               <span className="font-medium text-teal-800">
-                                · {formatDuration(travelMin)} ({travelMode})
+                                · {formatDistance(orgRoute.distance_m)} road · {formatDuration(travelMin)} ({travelMode})
                               </span>
+                            ) : (
+                              org.straight_line_distance_m != null && (
+                                <span>· {formatDistance(org.straight_line_distance_m)} straight-line</span>
+                              )
                             )}
                           </p>
                         </div>
@@ -620,7 +743,6 @@ export function HomePage() {
                                 </div>
                               </div>
 
-                              {/* Inline booking bar (Interaction 3: Get Token) + soft pre-booking travel warning */}
                               {isSelected && (
                                 <div className="border-t border-teal-100 bg-teal-50/70 px-5 py-3 space-y-2.5">
                                   {warn && (
@@ -687,13 +809,17 @@ export function HomePage() {
           <section className="space-y-3">
             <div className="flex flex-wrap items-end justify-between gap-2">
               <div>
-                <h2 className="text-sm font-semibold text-navy-900">
+                <h2 className="text-sm font-semibold text-navy-900 flex items-center gap-1.5">
                   {location
                     ? `Real establishments near ${location.label} (OpenStreetMap)`
                     : "Nearby real-world establishments (OpenStreetMap)"}
+                  {placesFetching && !placesLoading && <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-700" />}
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Discovery-only listings from OpenStreetMap. Live queue booking is not enabled until the venue joins QueueLess.
+                  Discovery-only listings from OpenStreetMap — no live queue booking until claimed and verified.
+                  {location && (placeSort === "road_distance" || placeSort === "travel_time") && !hasAnyRoadEstimate && (
+                    <> Showing straight-line fallback order until you load road ETAs.</>
+                  )}
                 </p>
               </div>
               {location && (
@@ -703,10 +829,7 @@ export function HomePage() {
                     <button
                       key={m}
                       type="button"
-                      onClick={() => {
-                        setTravelMode(m);
-                        setRoutePreviews({});
-                      }}
+                      onClick={() => setTravelMode(m)}
                       className={`rounded-md border px-2 py-1 capitalize font-medium ${
                         travelMode === m
                           ? "border-navy-900 bg-navy-900 text-white"
@@ -725,7 +848,7 @@ export function HomePage() {
                 <div className="space-y-0.5">
                   <p className="text-sm font-semibold text-navy-900">Your location is not set yet</p>
                   <p className="text-xs text-slate-600">
-                    Detect your current GPS position (with draggable accuracy pin) or search your locality to load real nearby hospitals, banks, offices, and road ETAs.
+                    Detect your current GPS position (with draggable accuracy pin) or search your locality to load real nearby hospitals, clinics, banks, offices, and road ETAs.
                   </p>
                 </div>
                 <button
@@ -736,19 +859,21 @@ export function HomePage() {
                   <MapPin className="h-3.5 w-3.5" /> Set &amp; confirm location
                 </button>
               </div>
-            ) : placesLoading ? (
-              <div className="space-y-2.5">
-                {[1, 2, 3].map((n) => (
-                  <div key={n} className="h-20 animate-pulse rounded-xl border border-slate-200 bg-white" />
+            ) : placesLoading || placesFetching ? (
+              <div className="grid gap-3 md:grid-cols-2" aria-busy="true" aria-label="Loading establishments">
+                {[1, 2, 3, 4].map((n) => (
+                  <div key={n} className="h-28 animate-pulse rounded-xl border border-slate-200 bg-white" />
                 ))}
               </div>
-            ) : placesData && !placesData.available ? (
-              <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
-                OpenStreetMap discovery is temporarily unavailable ({placesData.reason}). Try again in a moment or switch location.
+            ) : placesError || (placesData && !placesData.available) ? (
+              <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
+                OpenStreetMap discovery provider is temporarily unavailable
+                {placesData?.reason ? ` (${placesData.reason})` : ""}. Please retry in a moment.
               </div>
             ) : places.length === 0 ? (
               <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">
-                No matching OpenStreetMap establishments found within 6 km of {location.label}.
+                No matching OpenStreetMap establishments found within 6 km of {location.label}
+                {subcategory ? ` in ${subcategory}` : ""}.
               </div>
             ) : (
               <div className="grid gap-3 md:grid-cols-2">
@@ -756,7 +881,11 @@ export function HomePage() {
                   const expanded = selectedPlaceId === p.osm_id;
                   const route = routePreviews[p.osm_id];
                   const loadingRoute = routeLoadingKey === p.osm_id;
-                  const osmDirUrl = `https://www.openstreetmap.org/directions?from=${location.lat}%2C${location.lng}&to=${p.latitude}%2C${p.longitude}`;
+                  const osmDirUrl = osmDirectionsUrl(
+                    { lat: location.lat, lng: location.lng },
+                    { lat: p.latitude, lng: p.longitude },
+                    travelMode
+                  );
 
                   return (
                     <article
@@ -768,7 +897,7 @@ export function HomePage() {
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
                               <IndustryIcon type={p.type} className="h-3 w-3 text-teal-700" />
-                              {meta?.industries[p.type]?.short || p.type}
+                              {p.subcategory || meta?.industries[p.type]?.short || p.type}
                             </span>
                             <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
                               Discovery only
@@ -777,9 +906,25 @@ export function HomePage() {
                           <h3 className="text-sm font-semibold text-navy-900 leading-snug">{p.name}</h3>
                           {p.address && <p className="text-xs text-slate-500 line-clamp-1">{p.address}</p>}
                         </div>
-                        <span className="shrink-0 text-xs font-medium text-slate-700">
-                          {formatDistance(p.straight_line_distance_m)}
-                        </span>
+
+                        {/* Road distance & duration primary when available; straight-line clearly labelled */}
+                        <div className="shrink-0 text-right">
+                          {route?.available && route.distance_m != null ? (
+                            <>
+                              <p className="text-xs font-semibold text-teal-800">
+                                {formatDistance(route.distance_m)} road
+                              </p>
+                              <p className="text-[11px] text-slate-600">
+                                {formatDuration((route.duration_s || 0) / 60)} ({route.profile})
+                              </p>
+                            </>
+                          ) : (
+                            <p className="text-xs text-slate-600">
+                              {formatDistance(p.straight_line_distance_m)}{" "}
+                              <span className="text-[10px] text-slate-400 block">straight-line</span>
+                            </p>
+                          )}
+                        </div>
                       </div>
 
                       {/* Real OSM metadata — only shown when genuinely present */}
@@ -806,21 +951,33 @@ export function HomePage() {
                         )}
                       </div>
 
-                      {/* Road route preview result */}
-                      {route && (
-                        <div className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-700">
-                          {route.available ? (
-                            <p>
-                              Road route ({route.profile}): <strong>{formatDistance(route.distance_m)}</strong> ·{" "}
-                              <strong>{formatDuration((route.duration_s || 0) / 60)}</strong>
-                              {route.is_simulated ? " (simulated)" : " · OSRM road estimate (not live traffic)"}
-                            </p>
-                          ) : (
-                            <p className="text-amber-800">
-                              Road routing unavailable ({route.reason}). Straight-line distance:{" "}
-                              {formatDistance(route.straight_line_distance_m)}.
-                            </p>
-                          )}
+                      {/* Road route status + in-app Leaflet route preview */}
+                      {route && !route.available && (
+                        <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+                          {route.reason === "profile_not_supported"
+                            ? `Routing profile "${travelMode}" is unavailable for the configured provider.`
+                            : `Road routing unavailable (${route.reason}). Straight-line distance: ${formatDistance(
+                                route.straight_line_distance_m ?? p.straight_line_distance_m
+                              )}.`}
+                        </div>
+                      )}
+
+                      {expanded && route?.available && (
+                        <div className="space-y-2 pt-1">
+                          <p className="text-[11px] text-slate-500">
+                            OSRM {route.profile} route (does not include live traffic). Straight-line:{" "}
+                            {formatDistance(p.straight_line_distance_m)}.
+                          </p>
+                          <Suspense fallback={<div className="h-56 rounded-lg bg-slate-100 animate-pulse" />}>
+                            <RouteMap
+                              destination={{ latitude: p.latitude, longitude: p.longitude }}
+                              destinationLabel={p.name}
+                              origin={{ lat: location.lat, lng: location.lng }}
+                              geometry={route.geometry || null}
+                              isSimulated={route.is_simulated}
+                              onSelectOrigin={() => {}}
+                            />
+                          </Suspense>
                         </div>
                       )}
 
@@ -829,13 +986,20 @@ export function HomePage() {
                           type="button"
                           disabled={loadingRoute}
                           onClick={() => {
-                            setSelectedPlaceId(expanded ? null : p.osm_id);
-                            if (!route) loadRoutePreview(p.osm_id, p.latitude, p.longitude);
+                            const willExpand = !expanded;
+                            setSelectedPlaceId(willExpand ? p.osm_id : null);
+                            if (willExpand && !route) {
+                              loadRoutePreview(p.osm_id, p.latitude, p.longitude);
+                            }
                           }}
                           className="inline-flex items-center gap-1 text-xs font-medium text-navy-900 hover:text-teal-700"
                         >
-                          {loadingRoute ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Navigation className="h-3.5 w-3.5" />}
-                          {route?.available ? "Refresh road ETA" : `Road ETA (${travelMode})`}
+                          {loadingRoute ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Navigation className="h-3.5 w-3.5" />
+                          )}
+                          {expanded ? "Hide route map" : route?.available ? "Show route map" : `Road ETA & map (${travelMode})`}
                         </button>
                         <div className="flex items-center gap-3 text-xs">
                           <a
@@ -844,11 +1008,15 @@ export function HomePage() {
                             rel="noreferrer"
                             className="inline-flex items-center gap-1 text-slate-600 hover:text-navy-900"
                           >
-                            Directions <ExternalLink className="h-3 w-3" />
+                            External directions <ExternalLink className="h-3 w-3" />
                           </a>
-                          <Link to="/register-org" className="font-medium text-teal-700 hover:underline">
-                            Claim venue
-                          </Link>
+                          <button
+                            type="button"
+                            onClick={() => handleClaimVenue(p)}
+                            className="font-medium text-teal-700 hover:underline"
+                          >
+                            Claim Venue
+                          </button>
                         </div>
                       </div>
                     </article>

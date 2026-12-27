@@ -83,18 +83,25 @@ export interface OrganizationItem {
   is_demo: boolean;
   contact_phone: string | null;
   website?: string | null;
+  osm_id?: string | null;
   services: ServiceItem[];
   straight_line_distance_m: number | null;
   open_now: boolean;
 }
 
 export interface DiscoveryPlace {
+  osm_element_type: "node" | "way" | "relation";
+  osm_raw_id: string;
   osm_id: string;
   venue_tier: "DISCOVERY_ONLY";
   source: "openstreetmap";
   name: string;
   type: string;
+  subcategory: string | null;
   address: string | null;
+  city: string | null;
+  state: string | null;
+  postal_code: string | null;
   locality: string | null;
   latitude: number;
   longitude: number;

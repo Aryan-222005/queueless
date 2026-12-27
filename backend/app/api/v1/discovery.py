@@ -12,7 +12,7 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import DB, CurrentUser, client_ip, rate_limit
 from app.core.config import get_settings
 from app.core.errors import Conflict, Forbidden, NotFound
-from app.core.industries import INDUSTRIES
+from app.core.industries import INDUSTRIES, canonical_category
 from app.infrastructure.redis_client import cache_delete_prefix, cache_get, cache_set
 from app.models import Department, Organization, OrganizationMembership, Queue, Service
 from app.services.notifications import audit
@@ -98,6 +98,7 @@ def org_structure(db, org_id: uuid.UUID | None = None, *, include_demo: bool = F
             # Demo venues never expose real-world callable phone numbers
             "contact_phone": None if org.is_demo else org.contact_phone,
             "website": None if org.is_demo else org.website,
+            "osm_id": org.osm_id,
             "services": services,
         })
     cache_set(key, out, 300)
@@ -120,7 +121,7 @@ def hydrate(db, org: dict, lat: float | None, lng: float | None) -> dict:
 @router.get("/organizations")
 def list_organizations(
     db: DB,
-    type: str | None = Query(None, description="HOSPITAL | BANK | UNIVERSITY | GOVERNMENT | OFFICE | OTHER"),
+    type: str | None = Query(None, description="HEALTHCARE | BANK | EDUCATION | GOVERNMENT | OFFICE | OTHER"),
     q: str | None = Query(None, max_length=80),
     lat: float | None = Query(None, ge=-90, le=90),
     lng: float | None = Query(None, ge=-180, le=180),
@@ -129,7 +130,8 @@ def list_organizations(
 ):
     orgs = org_structure(db, include_demo=include_demo)
     if type:
-        orgs = [o for o in orgs if o["type"] == type]
+        wanted = canonical_category(type)
+        orgs = [o for o in orgs if canonical_category(o["type"]) == wanted]
     if q:
         needle = q.lower().strip()
         filtered = []
@@ -255,11 +257,12 @@ def nearby_places(
     lng: float = Query(..., ge=-180, le=180),
     radius_m: int = Query(5000, ge=500, le=15000),
     type: str | None = Query(None),
+    subcategory: str | None = Query(None, max_length=64),
     q: str | None = Query(None, max_length=80),
     fresh: bool = Query(False),
 ):
     rate_limit("places", client_ip(request), 30, 60)
-    return discover_nearby_places(lat, lng, radius_m=radius_m, category=type, q=q, fresh=fresh)
+    return discover_nearby_places(lat, lng, radius_m=radius_m, category=type, subcategory=subcategory, q=q, fresh=fresh)
 
 
 @router.get("/places/reverse")

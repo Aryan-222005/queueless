@@ -1,5 +1,5 @@
 import { AlertTriangle, CheckCircle2, Clock, Info, PauseCircle, XCircle } from "lucide-react";
-import type { ArrivalStatus } from "../features/arrival/arrival";
+import type { ArrivalPlanStatus, ArrivalStatus } from "../features/arrival/arrival";
 
 const TOKEN_STYLES: Record<string, { label: string; cls: string; Icon: typeof Clock }> = {
   WAITING: { label: "Waiting", cls: "bg-slate-100 text-slate-800 border-slate-200", Icon: Clock },
@@ -33,6 +33,29 @@ const ARRIVAL_STYLES: Record<ArrivalStatus, { label: string; cls: string; Icon: 
 
 export function ArrivalStatusBanner({ status, message }: { status: ArrivalStatus; message: string }) {
   const cfg = ARRIVAL_STYLES[status];
+  const Icon = cfg.Icon;
+  return (
+    <div role="status" className={`flex items-start gap-3 rounded-lg border px-4 py-3 ${cfg.cls}`}>
+      <Icon className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+      <div className="min-w-0">
+        <p className="text-sm font-semibold">{cfg.label}</p>
+        <p className="text-sm opacity-90">{message}</p>
+      </div>
+    </div>
+  );
+}
+
+const PLAN_STYLES: Record<ArrivalPlanStatus, { label: string; cls: string; Icon: typeof CheckCircle2 }> = {
+  SAFE_TO_WAIT: { label: "Safe to wait", cls: "bg-emerald-50 text-emerald-900 border-emerald-200", Icon: CheckCircle2 },
+  PREPARE_TO_LEAVE: { label: "Prepare to leave", cls: "bg-sky-50 text-sky-900 border-sky-200", Icon: Clock },
+  LEAVE_NOW: { label: "Leave now", cls: "bg-amber-50 text-amber-900 border-amber-300", Icon: Clock },
+  POTENTIALLY_LATE: { label: "Potentially late", cls: "bg-red-50 text-red-900 border-red-300", Icon: AlertTriangle },
+  ROUTING_UNAVAILABLE: { label: "Routing unavailable", cls: "bg-slate-100 text-slate-700 border-slate-200", Icon: Info },
+  QUEUE_UNAVAILABLE: { label: "Queue estimate unavailable", cls: "bg-slate-100 text-slate-700 border-slate-200", Icon: PauseCircle },
+};
+
+export function ArrivalPlanBanner({ status, message }: { status: ArrivalPlanStatus; message: string }) {
+  const cfg = PLAN_STYLES[status];
   const Icon = cfg.Icon;
   return (
     <div role="status" className={`flex items-start gap-3 rounded-lg border px-4 py-3 ${cfg.cls}`}>

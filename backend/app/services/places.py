@@ -1,71 +1,222 @@
-"""Real-world establishment discovery (Overpass API) and geocoding (Nominatim).
+"""Real-world establishment discovery (Overpass API), deterministic categorization,
+multi-signal deduplication, and Nominatim geocoding.
 
 Strict zero-cost & honesty guarantees:
   * Uses public OpenStreetMap Overpass mirrors and Nominatim with a descriptive
-    User-Agent and Valkey caching so public servers are never hammered.
-  * Never fabricates missing fields (phone, website, opening hours, address):
-    any attribute absent in OSM tags is returned as None.
-  * Every returned place is explicitly tagged `venue_tier = "DISCOVERY_ONLY"`
-    and `source = "openstreetmap"` so it is never confused with a verified
-    participating QueueLess partner.
+    User-Agent and Valkey caching.
+  * Never fabricates missing fields (phone, website, opening hours, address,
+    city, state, postal_code): absent OSM tags remain None.
+  * Deterministic tag-driven categorization with strict exclusions for grounds,
+    playgrounds, locality/place records, and private courier companies.
+  * Multi-signal deduplication merges overlapping node/way/relation duplicates
+    without ever merging distinct branches of the same bank or organization.
 """
 
 import hashlib
 import logging
+import re
 from typing import Any
 
 import httpx
 
 from app.core.config import get_settings
+from app.core.industries import canonical_category
 from app.infrastructure.redis_client import cache_get, cache_set
 from app.services.routing import haversine_m
 
 log = logging.getLogger("queueless.places")
 
-# Mapping from QueueLess category -> Overpass tag filters
+# Overpass tag queries per canonical main category
 CATEGORY_FILTERS: dict[str, list[tuple[str, str]]] = {
-    "HOSPITAL": [("amenity", "hospital"), ("amenity", "clinic")],
+    "HEALTHCARE": [
+        ("amenity", "hospital"),
+        ("amenity", "clinic"),
+        ("amenity", "dentist"),
+        ("amenity", "doctors"),
+        ("amenity", "pharmacy"),
+        ("healthcare", "laboratory"),
+        ("healthcare", "diagnostic"),
+        ("healthcare", "optometrist"),
+    ],
     "BANK": [("amenity", "bank")],
-    "UNIVERSITY": [("amenity", "university"), ("amenity", "college")],
-    "GOVERNMENT": [("office", "government"), ("amenity", "courthouse"), ("amenity", "townhall"), ("amenity", "post_office")],
-    "OFFICE": [("office", "company"), ("office", "administrative"), ("office", "telecommunication"), ("office", "insurance")],
+    "EDUCATION": [
+        ("amenity", "university"),
+        ("amenity", "college"),
+        ("amenity", "school"),
+        ("office", "educational_institution"),
+    ],
+    "GOVERNMENT": [
+        ("office", "government"),
+        ("amenity", "courthouse"),
+        ("amenity", "townhall"),
+        ("amenity", "post_office"),
+    ],
+    "OFFICE": [
+        ("office", "company"),
+        ("office", "administrative"),
+        ("office", "telecommunication"),
+        ("office", "insurance"),
+        ("office", "courier"),
+    ],
 }
 
+EXCLUDED_LEISURE = {
+    "pitch", "park", "playground", "stadium", "sports_centre", "garden",
+    "track", "recreation_ground", "common", "swimming_pool",
+}
+EXCLUDED_LANDUSE = {"recreation_ground", "grass", "meadow", "farmland", "forest", "cemetery", "orchard"}
+EXCLUDED_PLACE = {
+    "suburb", "neighbourhood", "locality", "quarter", "city", "town",
+    "village", "hamlet", "district", "county", "state", "region", "isolated_dwelling",
+}
 
-def _classify(tags: dict[str, str]) -> str:
-    amenity = tags.get("amenity", "")
-    office = tags.get("office", "")
-    if amenity in ("hospital", "clinic"):
-        return "HOSPITAL"
+PRIVATE_COURIER_TOKENS = (
+    "dhl", "fedex", "ups", "dtdc", "blue dart", "bluedart", "delhivery",
+    "aramex", "trackon", "ecom express", "xpressbees", "professional couriers",
+    "first flight", "skynet", "tnt express", "shree maruti", "shree tirupati",
+    "overseas courier", "courier",
+)
+
+
+def _norm_text(val: str | None) -> str:
+    if not val:
+        return ""
+    return re.sub(r"[^a-z0-9]+", " ", val.lower()).strip()
+
+
+def _norm_phone(val: str | None) -> str:
+    if not val:
+        return ""
+    digits = re.sub(r"\D+", "", val)
+    return digits[-10:] if len(digits) >= 7 else ""
+
+
+def _is_private_courier(tags: dict[str, str], name: str) -> bool:
+    if tags.get("post_office:type") in ("courier", "parcel_locker") or tags.get("shop") == "courier":
+        return True
+    if tags.get("office") in ("courier", "logistics"):
+        return True
+    haystack = " ".join(
+        filter(None, [tags.get("brand"), tags.get("operator"), name])
+    ).lower()
+    # Genuine India Post / government post offices stay public post offices
+    if "india post" in haystack or "indian post" in haystack or "bhartiya dak" in haystack:
+        return False
+    return any(tok in haystack for tok in PRIVATE_COURIER_TOKENS)
+
+
+def _should_exclude(tags: dict[str, str]) -> bool:
+    """Exclude grounds, playgrounds, sports pitches, locality/place records, and non-establishments."""
+    if tags.get("place") in EXCLUDED_PLACE:
+        return True
+    if tags.get("boundary"):
+        return True
+    if tags.get("leisure") in EXCLUDED_LEISURE or tags.get("sport"):
+        return True
+    if tags.get("landuse") in EXCLUDED_LANDUSE and not tags.get("building"):
+        return True
+    return False
+
+
+def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None, str | None]:
+    """Deterministic tag-driven classification returning (category, subcategory).
+
+    Returns (None, None) when an element is irrelevant/excluded or too ambiguous.
+    Never classifies solely by name; uses reliable OSM tags first.
+    """
+    if _should_exclude(tags):
+        return None, None
+
+    amenity = (tags.get("amenity") or "").lower()
+    healthcare = (tags.get("healthcare") or "").lower()
+    speciality = (tags.get("healthcare:speciality") or "").lower()
+    office = (tags.get("office") or "").lower()
+    shop = (tags.get("shop") or "").lower()
+    government = (tags.get("government") or "").lower()
+
+    # --- HEALTHCARE (check specific subcategories before generic hospital/clinic) ---
+    if amenity == "pharmacy" or healthcare == "pharmacy" or shop == "chemist":
+        return "HEALTHCARE", "Pharmacies"
+    if amenity == "dentist" or healthcare == "dentist" or "dental" in speciality:
+        return "HEALTHCARE", "Dental clinics"
+    if healthcare in ("laboratory", "diagnostic", "sample_collection", "blood_donation"):
+        return "HEALTHCARE", "Diagnostic centres"
+    if healthcare == "optometrist" or "ophthalmology" in speciality or "optometry" in speciality:
+        return "HEALTHCARE", "Eye care centres"
+    if amenity == "clinic" or amenity == "doctors" or healthcare in ("clinic", "doctor", "centre"):
+        return "HEALTHCARE", "Clinics"
+    if amenity == "hospital" or healthcare == "hospital":
+        # Conservative guard: if tagged with shop=* alongside hospital, treat as pharmacy/retail not hospital
+        if shop:
+            return "HEALTHCARE", "Pharmacies"
+        return "HEALTHCARE", "Hospitals"
+
+    # --- BANKS ---
     if amenity == "bank":
-        return "BANK"
-    if amenity in ("university", "college"):
-        return "UNIVERSITY"
-    if office == "government" or amenity in ("courthouse", "townhall", "post_office"):
-        return "GOVERNMENT"
-    if office:
-        return "OFFICE"
-    return "OTHER"
+        return "BANK", None
+
+    # --- EDUCATION ---
+    if office == "educational_institution":
+        return "EDUCATION", "Administrative offices"
+    if amenity == "school":
+        return "EDUCATION", "Schools"
+    if amenity == "college":
+        return "EDUCATION", "Colleges"
+    if amenity == "university":
+        return "EDUCATION", "Universities"
+
+    # --- GOVERNMENT (strictly exclude private couriers & ambiguous locality nodes) ---
+    if amenity == "post_office":
+        if _is_private_courier(tags, name):
+            return "OFFICE", None
+        return "GOVERNMENT", "Public post offices"
+    if amenity == "courthouse":
+        return "GOVERNMENT", "Courts"
+    if amenity == "townhall" or government in ("municipality", "local_authority", "city"):
+        return "GOVERNMENT", "Municipal offices"
+    if office == "government":
+        if government in ("public_service", "register_office", "citizen", "passport"):
+            return "GOVERNMENT", "Citizen service centres"
+        return "GOVERNMENT", "Government offices"
+
+    # --- OFFICES ---
+    if office in ("company", "administrative", "telecommunication", "insurance", "courier", "logistics", "ngo", "it"):
+        return "OFFICE", None
+
+    return None, None
 
 
-def _build_address(tags: dict[str, str]) -> str | None:
+def _extract_address(tags: dict[str, str]) -> dict[str, str | None]:
+    city = tags.get("addr:city") or tags.get("addr:town") or tags.get("addr:district") or None
+    state = tags.get("addr:state") or None
+    postal_code = tags.get("addr:postcode") or None
+    locality = tags.get("addr:suburb") or tags.get("addr:neighbourhood") or city
     if tags.get("addr:full"):
-        return tags["addr:full"]
-    parts = [
-        tags.get("addr:housenumber"),
-        tags.get("addr:street"),
-        tags.get("addr:suburb") or tags.get("addr:neighbourhood"),
-        tags.get("addr:city") or tags.get("addr:town") or tags.get("addr:district"),
-        tags.get("addr:state"),
-        tags.get("addr:postcode"),
-    ]
-    cleaned = [p.strip() for p in parts if p and p.strip()]
-    return ", ".join(cleaned) if cleaned else None
+        full = tags["addr:full"].strip()
+    else:
+        parts = [
+            tags.get("addr:housenumber"),
+            tags.get("addr:street"),
+            tags.get("addr:suburb") or tags.get("addr:neighbourhood"),
+            city,
+            state,
+            postal_code,
+        ]
+        cleaned = [p.strip() for p in parts if p and p.strip()]
+        full = ", ".join(dict.fromkeys(cleaned)) if cleaned else None
+    return {
+        "address": full,
+        "city": city.strip() if city else None,
+        "state": state.strip() if state else None,
+        "postal_code": postal_code.strip() if postal_code else None,
+        "locality": locality.strip() if locality else None,
+    }
 
 
 def _build_overpass_query(lat: float, lng: float, radius_m: int, category: str | None) -> str:
-    if category and category in CATEGORY_FILTERS:
-        filters = CATEGORY_FILTERS[category]
+    canon = canonical_category(category)
+    if canon and canon in CATEGORY_FILTERS:
+        filters = CATEGORY_FILTERS[canon]
     else:
         filters = [pair for pairs in CATEGORY_FILTERS.values() for pair in pairs]
 
@@ -73,13 +224,90 @@ def _build_overpass_query(lat: float, lng: float, radius_m: int, category: str |
     for key, val in filters:
         clauses.append(f'nwr["{key}"="{val}"]["name"](around:{radius_m},{lat:.5f},{lng:.5f});')
     body = "\n  ".join(clauses)
-    return f"[out:json][timeout:12];\n(\n  {body}\n);\nout center 60;"
+    return f"[out:json][timeout:12];\n(\n  {body}\n);\nout center 80;"
 
 
-def _parse_elements(elements: list[dict[str, Any]], origin_lat: float, origin_lng: float, q: str | None) -> list[dict]:
-    seen: set[str] = set()
+def _merge_place_metadata(primary: dict, duplicate: dict) -> dict:
+    """Merge complementary non-null metadata from a duplicate OSM element into the primary record."""
+    merged = dict(primary)
+    for field in ("address", "city", "state", "postal_code", "locality", "opening_hours", "website", "phone", "operator", "subcategory"):
+        if not merged.get(field) and duplicate.get(field):
+            merged[field] = duplicate[field]
+    # Prefer the longer/more detailed address if both exist
+    if duplicate.get("address") and merged.get("address") and len(duplicate["address"]) > len(merged["address"]):
+        merged["address"] = duplicate["address"]
+    return merged
+
+
+def _are_duplicates(a: dict, b: dict) -> bool:
+    """Determine if two discovery records represent the same physical establishment.
+
+    Never merges distinct branches (e.g., two SBI branches >120m apart with different
+    addresses/phones) merely because they share the same organization name.
+    """
+    if a["osm_id"] == b["osm_id"]:
+        return True
+    if a["type"] != b["type"]:
+        return False
+
+    name_a, name_b = _norm_text(a["name"]), _norm_text(b["name"])
+    if not name_a or name_a != name_b:
+        return False
+
+    dist_m = haversine_m(a["latitude"], a["longitude"], b["latitude"], b["longitude"])
+    phone_a, phone_b = _norm_phone(a.get("phone")), _norm_phone(b.get("phone"))
+    addr_a, addr_b = _norm_text(a.get("address")), _norm_text(b.get("address"))
+
+    # Conflicting non-empty phones or conflicting non-empty addresses beyond 40m => distinct branches
+    if phone_a and phone_b and phone_a != phone_b and dist_m > 40:
+        return False
+    if addr_a and addr_b and addr_a != addr_b and dist_m > 60:
+        return False
+
+    # Overlapping OSM node + way/relation or very close identical name
+    if dist_m <= 120:
+        return True
+
+    # Slightly further (up to 250m) ONLY if phone or address also matches identically
+    if dist_m <= 250 and ((phone_a and phone_a == phone_b) or (addr_a and addr_a == addr_b)):
+        return True
+
+    return False
+
+
+def _deduplicate_places(items: list[dict]) -> list[dict]:
+    deduped: list[dict] = []
+    for item in items:
+        matched_idx: int | None = None
+        for idx, existing in enumerate(deduped):
+            if _are_duplicates(existing, item):
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            deduped.append(item)
+        else:
+            existing = deduped[matched_idx]
+            # Prefer way/relation over bare node if they are equally rich, else merge into existing
+            if existing["osm_element_type"] == "node" and item["osm_element_type"] != "node":
+                deduped[matched_idx] = _merge_place_metadata(item, existing)
+            else:
+                deduped[matched_idx] = _merge_place_metadata(existing, item)
+    return deduped
+
+
+def _parse_elements(
+    elements: list[dict[str, Any]],
+    origin_lat: float,
+    origin_lng: float,
+    q: str | None,
+    *,
+    category: str | None = None,
+    subcategory: str | None = None,
+) -> list[dict]:
     items: list[dict] = []
     needle = q.lower().strip() if q else ""
+    wanted_cat = canonical_category(category)
+    wanted_sub = subcategory.lower().strip() if subcategory else None
 
     for el in elements:
         tags = el.get("tags") or {}
@@ -91,25 +319,38 @@ def _parse_elements(elements: list[dict[str, Any]], origin_lat: float, origin_ln
         if lat is None or lng is None:
             continue
 
-        dedupe_key = f"{name.lower()}:{round(float(lat), 4)}:{round(float(lng), 4)}"
-        if dedupe_key in seen:
+        cat, subcat = classify_osm_tags(tags, name)
+        if not cat:
             continue
-        seen.add(dedupe_key)
-
-        address = _build_address(tags)
-        locality = tags.get("addr:suburb") or tags.get("addr:city") or tags.get("addr:town") or None
-        if needle and needle not in name.lower() and needle not in (address or "").lower() and needle not in (locality or "").lower():
+        if wanted_cat and cat != wanted_cat:
+            continue
+        if wanted_sub and (subcat or "").lower() != wanted_sub:
             continue
 
+        addr_info = _extract_address(tags)
+        if needle and not any(
+            needle in (field or "").lower()
+            for field in (name, addr_info["address"], addr_info["locality"], subcat, tags.get("operator"))
+        ):
+            continue
+
+        el_type = el.get("type", "node")
+        raw_id = el.get("id")
         dist = round(haversine_m(origin_lat, origin_lng, float(lat), float(lng)))
         items.append({
-            "osm_id": f"{el.get('type', 'node')}/{el.get('id')}",
+            "osm_element_type": el_type,
+            "osm_raw_id": str(raw_id),
+            "osm_id": f"{el_type}/{raw_id}",
             "venue_tier": "DISCOVERY_ONLY",
             "source": "openstreetmap",
             "name": name,
-            "type": _classify(tags),
-            "address": address,
-            "locality": locality,
+            "type": cat,
+            "subcategory": subcat,
+            "address": addr_info["address"],
+            "city": addr_info["city"],
+            "state": addr_info["state"],
+            "postal_code": addr_info["postal_code"],
+            "locality": addr_info["locality"],
             "latitude": round(float(lat), 6),
             "longitude": round(float(lng), 6),
             "straight_line_distance_m": dist,
@@ -119,8 +360,9 @@ def _parse_elements(elements: list[dict[str, Any]], origin_lat: float, origin_ln
             "operator": tags.get("operator") or None,
         })
 
-    items.sort(key=lambda x: x["straight_line_distance_m"])
-    return items[:40]
+    deduped = _deduplicate_places(items)
+    deduped.sort(key=lambda x: x["straight_line_distance_m"])
+    return deduped[:40]
 
 
 def discover_nearby_places(
@@ -129,22 +371,23 @@ def discover_nearby_places(
     *,
     radius_m: int = 5000,
     category: str | None = None,
+    subcategory: str | None = None,
     q: str | None = None,
     fresh: bool = False,
 ) -> dict[str, Any]:
     """Fetch real-world establishments from OpenStreetMap Overpass API with mirror failover & caching."""
     s = get_settings()
     radius_m = min(max(radius_m, 500), 15_000)
-    # Round to 3 decimals (~110m) so cache keys stay tight while avoiding exact-point keys
+    canon = canonical_category(category)
     grid_lat, grid_lng = round(lat, 3), round(lng, 3)
-    cache_key = f"places:v2:{grid_lat:.3f}:{grid_lng:.3f}:{radius_m}:{category or 'ALL'}"
+    cache_key = f"places:v3:{grid_lat:.3f}:{grid_lng:.3f}:{radius_m}:{canon or 'ALL'}"
     cached_raw = None if fresh else cache_get(cache_key)
 
     if cached_raw is not None:
-        items = _parse_elements(cached_raw, lat, lng, q)
+        items = _parse_elements(cached_raw, lat, lng, q, category=canon, subcategory=subcategory)
         return {"available": True, "cached": True, "source": "openstreetmap", "items": items}
 
-    query = _build_overpass_query(lat, lng, radius_m, category)
+    query = _build_overpass_query(lat, lng, radius_m, canon)
     headers = {"User-Agent": s.osm_user_agent}
     last_err = "overpass_unavailable"
 
@@ -159,7 +402,7 @@ def discover_nearby_places(
                     "available": True,
                     "cached": False,
                     "source": "openstreetmap",
-                    "items": _parse_elements(elements, lat, lng, q),
+                    "items": _parse_elements(elements, lat, lng, q, category=canon, subcategory=subcategory),
                 }
             last_err = f"http_{resp.status_code}"
         except httpx.TimeoutException:
@@ -174,12 +417,7 @@ def discover_nearby_places(
 
 
 def reverse_geocode(lat: float, lng: float, *, fresh: bool = False) -> dict[str, Any]:
-    """Resolve coordinates to street/neighbourhood + city using Nominatim zoom=18.
-
-    Uses zoom=18 (instead of 14) so Nominatim resolves the actual street/neighbourhood
-    rather than snapping to a distant city-level suburb node (which can be 5-8 km off).
-    Always echoes the exact requested lat/lng back so callers never drift to cached coords.
-    """
+    """Resolve coordinates to street/neighbourhood + city using Nominatim zoom=18."""
     s = get_settings()
     key = f"revgeo:v2:{lat:.4f}:{lng:.4f}"
     cached = None if fresh else cache_get(key)
@@ -196,7 +434,6 @@ def reverse_geocode(lat: float, lng: float, *, fresh: bool = False) -> dict[str,
             return {"available": False, "reason": f"http_{resp.status_code}"}
         data = resp.json()
         addr = data.get("address") or {}
-        # Prefer fine-grained street / residential / neighbourhood before coarse suburb
         fine = (
             addr.get("neighbourhood")
             or addr.get("residential")

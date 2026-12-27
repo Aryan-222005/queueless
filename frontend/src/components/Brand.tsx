@@ -20,10 +20,12 @@ export function BrandMark({ compact = false }: { compact?: boolean }) {
 
 export function IndustryIcon({ type, className = "h-4 w-4" }: { type: string; className?: string }) {
   switch (type) {
+    case "HEALTHCARE":
     case "HOSPITAL":
       return <Stethoscope className={className} aria-hidden="true" />;
     case "BANK":
       return <Landmark className={className} aria-hidden="true" />;
+    case "EDUCATION":
     case "UNIVERSITY":
       return <GraduationCap className={className} aria-hidden="true" />;
     case "GOVERNMENT":

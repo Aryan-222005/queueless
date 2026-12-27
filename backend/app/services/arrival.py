@@ -110,3 +110,90 @@ def pre_booking_warning(
             ),
         }
     return None
+
+
+PLAN_STATUS_LABELS: dict[str, str] = {
+    "SAFE_TO_WAIT": "Safe to wait",
+    "PREPARE_TO_LEAVE": "Prepare to leave",
+    "LEAVE_NOW": "Leave now",
+    "POTENTIALLY_LATE": "Potentially late",
+    "ROUTING_UNAVAILABLE": "Routing unavailable",
+    "QUEUE_UNAVAILABLE": "Queue estimate unavailable",
+}
+
+
+@dataclass(frozen=True)
+class ArrivalPlan:
+    status: str
+    label: str
+    queue_wait_minutes: float | None
+    base_travel_minutes: float | None
+    safety_buffer_minutes: float
+    adjusted_travel_minutes: float | None
+    check_in_buffer_minutes: float
+    expected_service_at: datetime | None
+    report_by: datetime | None
+    leave_by: datetime | None
+    time_until_departure_minutes: float | None
+    potential_lateness_minutes: float | None
+    message: str
+
+
+def calculate_arrival_plan(
+    now: datetime,
+    queue_minutes: float | None,
+    base_travel_minutes: float | None,
+    *,
+    check_in_buffer_minutes: float = 5.0,
+    safety_buffer_minutes: float = 5.0,
+) -> ArrivalPlan:
+    """Phase 8.2 arrival plan with explicit travel safety buffer (not live traffic)."""
+    safety = max(float(safety_buffer_minutes), 0.0)
+    checkin = max(float(check_in_buffer_minutes), 0.0)
+
+    if queue_minutes is None or queue_minutes < 0:
+        adj = (base_travel_minutes + safety) if (base_travel_minutes is not None and base_travel_minutes >= 0) else None
+        return ArrivalPlan(
+            "QUEUE_UNAVAILABLE", PLAN_STATUS_LABELS["QUEUE_UNAVAILABLE"],
+            None, base_travel_minutes, safety, adj, checkin, None, None, None, None, None,
+            "Queue waiting-time estimate is currently unavailable. Your place in line is still tracked.",
+        )
+
+    service = now + timedelta(minutes=queue_minutes)
+    report = service - timedelta(minutes=checkin)
+
+    if base_travel_minutes is None or base_travel_minutes < 0:
+        return ArrivalPlan(
+            "ROUTING_UNAVAILABLE", PLAN_STATUS_LABELS["ROUTING_UNAVAILABLE"],
+            queue_minutes, None, safety, None, checkin, service, report, None, None, None,
+            "Travel route estimate is unavailable. Enter a manual travel duration or pick your starting point.",
+        )
+
+    adjusted_travel = base_travel_minutes + safety
+    depart = report - timedelta(minutes=adjusted_travel)
+    remaining = (depart - now).total_seconds() / 60.0
+
+    if remaining < 0:
+        lateness = abs(remaining)
+        status = "POTENTIALLY_LATE"
+        msg = (
+            f"You may arrive about {format_duration(lateness)} after your recommended reporting deadline "
+            "(buffered estimate; does not include live traffic)."
+        )
+    elif remaining < 2.0:
+        lateness = None
+        status = "LEAVE_NOW"
+        msg = "Leave now to preserve your check-in and travel safety buffers."
+    elif remaining < 10.0:
+        lateness = None
+        status = "PREPARE_TO_LEAVE"
+        msg = f"Prepare to leave in {format_duration(remaining)}."
+    else:
+        lateness = None
+        status = "SAFE_TO_WAIT"
+        msg = f"Safe to wait. Recommended departure in {format_duration(remaining)}."
+
+    return ArrivalPlan(
+        status, PLAN_STATUS_LABELS[status], queue_minutes, base_travel_minutes, safety, adjusted_travel,
+        checkin, service, report, depart, remaining, lateness, msg,
+    )

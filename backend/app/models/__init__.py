@@ -90,6 +90,8 @@ class Organization(Base):
     verification_status: Mapped[str] = mapped_column(String(16), default="VERIFIED", server_default="VERIFIED")
     submitted_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     website: Mapped[str | None] = mapped_column(String(300))
+    osm_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    source: Mapped[str | None] = mapped_column(String(32))
     late_policy: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(
@@ -101,6 +103,55 @@ class Organization(Base):
         CheckConstraint("verification_status IN ('VERIFIED','PENDING','REJECTED')", name="ck_org_verification"),
         CheckConstraint("latitude IS NULL OR (latitude BETWEEN -90 AND 90)", name="ck_org_lat"),
         CheckConstraint("longitude IS NULL OR (longitude BETWEEN -180 AND 180)", name="ck_org_lng"),
+    )
+
+
+class VenueClaim(Base):
+    """Dedicated claim workflow for onboarding a real OpenStreetMap establishment.
+
+    Claims always start PENDING and require authorized admin approval before
+    creating/activating a verified participating organization.
+    """
+
+    __tablename__ = "venue_claims"
+    id: Mapped[uuid.UUID] = _id()
+    osm_element_type: Mapped[str] = mapped_column(String(16))
+    osm_id: Mapped[str] = mapped_column(String(64))
+    source: Mapped[str] = mapped_column(String(32), default="openstreetmap")
+    organization_name: Mapped[str] = mapped_column(String(180))
+    category: Mapped[str] = mapped_column(String(32))
+    subcategory: Mapped[str | None] = mapped_column(String(64))
+    physical_address: Mapped[str | None] = mapped_column(String(350))
+    city: Mapped[str | None] = mapped_column(String(120))
+    state: Mapped[str | None] = mapped_column(String(120))
+    postal_code: Mapped[str | None] = mapped_column(String(32))
+    latitude: Mapped[float] = mapped_column(Float)
+    longitude: Mapped[float] = mapped_column(Float)
+    phone: Mapped[str | None] = mapped_column(String(64))
+    website: Mapped[str | None] = mapped_column(String(300))
+    representative_name: Mapped[str] = mapped_column(String(120))
+    designation: Mapped[str] = mapped_column(String(120))
+    official_email: Mapped[str] = mapped_column(String(254))
+    contact_phone: Mapped[str] = mapped_column(String(32))
+    authorization_declared: Mapped[bool] = mapped_column(default=False)
+    status: Mapped[str] = mapped_column(String(16), default="PENDING")
+    submitted_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("organizations.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = _ts()
+
+    __table_args__ = (
+        CheckConstraint("osm_element_type IN ('node','way','relation')", name="ck_claim_osm_type"),
+        CheckConstraint("status IN ('PENDING','APPROVED','REJECTED')", name="ck_claim_status"),
+        CheckConstraint("latitude BETWEEN -90 AND 90", name="ck_claim_lat"),
+        CheckConstraint("longitude BETWEEN -180 AND 180", name="ck_claim_lng"),
+        Index(
+            "uq_active_claim_per_osm",
+            "osm_id",
+            unique=True,
+            postgresql_where=text("status IN ('PENDING','APPROVED')"),
+        ),
     )
 
 
