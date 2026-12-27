@@ -34,6 +34,7 @@ def user_payload(db, user: User) -> dict:
     ).scalars().all()
     return {
         "id": str(user.id), "full_name": user.full_name, "email": user.email, "phone": user.phone,
+        "is_superadmin": bool(user.is_superadmin),
         "memberships": [{"organization_id": str(m.organization_id), "organization_name": m.organization.name,
                          "organization_type": m.organization.organization_type, "role": m.role} for m in memberships],
     }

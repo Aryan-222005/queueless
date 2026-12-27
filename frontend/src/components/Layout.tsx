@@ -80,6 +80,11 @@ export function AppLayout() {
                     <ShieldCheck className="h-4 w-4" /> Admin
                   </NavLink>
                 )}
+                {user.is_superadmin && (
+                  <NavLink to="/superadmin" className={navCls}>
+                    <ShieldCheck className="h-4 w-4 text-teal-700" /> Platform
+                  </NavLink>
+                )}
               </nav>
             )}
           </div>

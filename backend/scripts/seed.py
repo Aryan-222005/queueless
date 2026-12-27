@@ -66,6 +66,10 @@ def ensure_membership(db, org_id, user_id, role: str) -> None:
 def ensure_org(db, **kwargs) -> Organization:
     o = db.scalar(select(Organization).where(Organization.slug == kwargs["slug"]))
     if o:
+        if o.is_demo:
+            for field in ("name", "description", "physical_address", "locality", "latitude", "longitude", "contact_phone"):
+                if field in kwargs:
+                    setattr(o, field, kwargs[field])
         return o
     o = Organization(**kwargs, is_demo=True)
     db.add(o)
@@ -272,6 +276,10 @@ def main() -> None:
         sys.exit(1)
 
     with SessionLocal() as db:
+        # Local-only platform super-administrator (never seeded in production)
+        superadmin = get_or_create_user(db, "superadmin@demo.queueless.dev", "Platform Super Admin")
+        superadmin.is_superadmin = True
+
         # Primary demo accounts
         customer = get_or_create_user(db, "customer@demo.queueless.dev", "Aarav Sharma", "+91-9876543210")
         hosp_staff = get_or_create_user(db, "staff.hospital@demo.queueless.dev", "Meera Nair")
@@ -280,6 +288,7 @@ def main() -> None:
         bank_admin = get_or_create_user(db, "admin.bank@demo.queueless.dev", "Priya Menon")
         uni_staff = get_or_create_user(db, "staff.university@demo.queueless.dev", "Suresh Iyer")
         gov_staff = get_or_create_user(db, "staff.gov@demo.queueless.dev", "Kavita Joshi")
+        office_staff = get_or_create_user(db, "staff.office@demo.queueless.dev", "Deepak Verma")
 
         # Background customers for active queues & history
         bg_customers = [
@@ -289,19 +298,19 @@ def main() -> None:
             )
         ]
 
-        # 1. Hospital
+        # 1. Fictional Hospital (Agra Demo)
         hosp = ensure_org(
             db,
-            name="St. Jude Community Hospital",
+            name="Tajview Demo General Hospital",
             slug="st-jude-hospital-demo",
-            organization_type="HOSPITAL",
-            description="Fictional demonstration multi-specialty outpatient clinic.",
-            physical_address="42 MG Road, Shivajinagar, Bengaluru 560001",
-            locality="MG Road, Bengaluru",
-            latitude=12.9756,
-            longitude=77.6066,
+            organization_type="HEALTHCARE",
+            description="Fictional demonstration multi-specialty outpatient clinic near Agra (demo only).",
+            physical_address="Demo Sector 4, Fatehabad Road, Agra 282001 (Fictional)",
+            locality="Fatehabad Road, Agra (Demo)",
+            latitude=27.1635,
+            longitude=78.0421,
             timezone="Asia/Kolkata",
-            contact_phone="+91-80-4000-1100",
+            contact_phone=None,
             late_policy={"allow_extension_requests": True, "max_extension_minutes": 15},
         )
         ensure_membership(db, hosp.id, hosp_admin.id, "ADMIN")
@@ -330,19 +339,19 @@ def main() -> None:
         c_diag1 = ensure_counter(db, d_diag.id, "Lab Bay 1", "OPEN", hosp_staff.id, [q_diag.id])
         c_phar1 = ensure_counter(db, d_phar.id, "Pharmacy Window 1", "OPEN", hosp_staff.id, [q_phar.id])
 
-        # 2. Bank
+        # 2. Fictional Bank (Agra Demo)
         bank = ensure_org(
             db,
-            name="Deccan Metro Bank — Indiranagar",
+            name="Yamuna Demo Cooperative Bank",
             slug="deccan-metro-bank-demo",
             organization_type="BANK",
-            description="Fictional demonstration retail banking branch.",
-            physical_address="100 Feet Road, HAL 2nd Stage, Indiranagar, Bengaluru 560038",
-            locality="Indiranagar, Bengaluru",
-            latitude=12.9784,
-            longitude=77.6408,
+            description="Fictional demonstration retail banking branch near Agra (demo only).",
+            physical_address="Demo Block 12, Sanjay Place, Agra 282002 (Fictional)",
+            locality="Sanjay Place, Agra (Demo)",
+            latitude=27.1982,
+            longitude=78.0085,
             timezone="Asia/Kolkata",
-            contact_phone="+91-80-4000-2200",
+            contact_phone=None,
             late_policy={"allow_extension_requests": True, "max_extension_minutes": 10},
         )
         ensure_membership(db, bank.id, bank_admin.id, "ADMIN")
@@ -368,19 +377,19 @@ def main() -> None:
         c_cash = ensure_counter(db, d_teller.id, "Counter 1", "OPEN", bank_staff.id, [q_cash.id])
         c_kyc = ensure_counter(db, d_acct.id, "Desk 4", "OPEN", bank_staff.id, [q_kyc.id, q_loan.id])
 
-        # 3. University
+        # 3. Fictional Education Institution (Agra Demo)
         uni = ensure_org(
             db,
-            name="Karnataka Technical University",
+            name="Braj Demo Institute of Technology",
             slug="ktu-campus-demo",
             organization_type="UNIVERSITY",
-            description="Fictional demonstration university student services.",
-            physical_address="Admin Block, Malleshwaram, Bengaluru 560003",
-            locality="Malleshwaram, Bengaluru",
-            latitude=13.0031,
-            longitude=77.5643,
+            description="Fictional demonstration university student services near Agra (demo only).",
+            physical_address="Demo Academic Block, Dayalbagh Road, Agra 282005 (Fictional)",
+            locality="Dayalbagh Road, Agra (Demo)",
+            latitude=27.2245,
+            longitude=78.0124,
             timezone="Asia/Kolkata",
-            contact_phone="+91-80-4000-3300",
+            contact_phone=None,
         )
         ensure_membership(db, uni.id, uni_staff.id, "ADMIN")
         d_uacc = ensure_dept(db, uni.id, "ACC", "Accounts Office", "Admin Block, Room 104", "Tuition and fee receipts")
@@ -394,19 +403,19 @@ def main() -> None:
         _, q_ulib = ensure_service_and_queue(db, d_ulib.id, "LIB", "Library Helpdesk", "No-dues and card issue", duration=4, requires_check_in=False)
         c_uni = ensure_counter(db, d_uacc.id, "Accounts Window 1", "OPEN", uni_staff.id, [q_uacc.id, q_ureg.id, q_uexm.id, q_ulib.id])
 
-        # 4. Government service centre
+        # 4. Fictional Government Service Centre (Agra Demo)
         gov = ensure_org(
             db,
-            name="Civic Seva Centre — Koramangala",
+            name="Agra Model Demo Seva Kendra",
             slug="civic-seva-koramangala-demo",
             organization_type="GOVERNMENT",
-            description="Fictional demonstration citizen service centre.",
-            physical_address="80 Feet Road, 4th Block, Koramangala, Bengaluru 560034",
-            locality="Koramangala, Bengaluru",
-            latitude=12.9352,
-            longitude=77.6245,
+            description="Fictional demonstration citizen service centre near Agra (demo only).",
+            physical_address="Demo Civic Bhawan, MG Road, Agra 282002 (Fictional)",
+            locality="MG Road, Agra (Demo)",
+            latitude=27.1856,
+            longitude=78.0042,
             timezone="Asia/Kolkata",
-            contact_phone="+91-80-4000-4400",
+            contact_phone=None,
             late_policy={"allow_extension_requests": False, "max_extension_minutes": 0},
         )
         ensure_membership(db, gov.id, gov_staff.id, "ADMIN")
@@ -421,6 +430,26 @@ def main() -> None:
         )
         c_gov = ensure_counter(db, d_gdoc.id, "Window 1", "OPEN", gov_staff.id, [q_gver.id, q_gcer.id])
 
+        # 5. Fictional Office & Service Centre (Agra Demo)
+        office = ensure_org(
+            db,
+            name="Sikandra Demo Business Hub",
+            slug="sikandra-demo-office",
+            organization_type="OFFICE",
+            description="Fictional demonstration office & customer support centre near Agra (demo only).",
+            physical_address="Demo Block C, Sikandra Industrial Area, Agra 282007 (Fictional)",
+            locality="Sikandra, Agra (Demo)",
+            latitude=27.2160,
+            longitude=77.9510,
+            timezone="Asia/Kolkata",
+            contact_phone=None,
+        )
+        ensure_membership(db, office.id, office_staff.id, "ADMIN")
+        d_orep = ensure_dept(db, office.id, "REC", "Reception & Support", "Lobby Desk 1–2", "Visitor reception & support")
+        _, q_orep = ensure_service_and_queue(db, d_orep.id, "REC", "Visitor Reception", "Guest pass & appointments", duration=5, requires_check_in=False)
+        _, q_osup = ensure_service_and_queue(db, d_orep.id, "SUP", "Customer Support", "Account & service desk", duration=8)
+        c_off = ensure_counter(db, d_orep.id, "Reception Desk 1", "OPEN", office_staff.id, [q_orep.id, q_osup.id])
+
         # Seed history & today's waiting tokens
         seed_history(db, q_opd, c_opd1, bg_customers, hosp_staff, hosp.timezone)
         seed_history(db, q_diag, c_diag1, bg_customers, hosp_staff, hosp.timezone)
@@ -429,6 +458,7 @@ def main() -> None:
         seed_history(db, q_kyc, c_kyc, bg_customers, bank_staff, bank.timezone)
         seed_history(db, q_uacc, c_uni, bg_customers, uni_staff, uni.timezone)
         seed_history(db, q_gver, c_gov, bg_customers, gov_staff, gov.timezone)
+        seed_history(db, q_orep, c_off, bg_customers, office_staff, office.timezone)
 
         # Give primary demo customer one favourite for immediate quick-repeat UX
         fav = db.scalar(select(Favourite).where(Favourite.user_id == customer.id, Favourite.service_id == s_opd.id))

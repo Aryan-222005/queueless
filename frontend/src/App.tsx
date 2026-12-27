@@ -11,6 +11,7 @@ import { ActiveTokenPage } from "./pages/ActiveTokenPage";
 import { FavouritesPage, HistoryPage, NotificationsPage, ProfilePage } from "./pages/CustomerPages";
 import { StaffDashboard } from "./pages/StaffDashboard";
 import { AdminDashboard } from "./pages/AdminDashboard";
+import { SuperAdminDashboard } from "./pages/SuperAdminDashboard";
 import { RegisterOrgPage } from "./pages/RegisterOrgPage";
 import { ClaimVenuePage } from "./pages/ClaimVenuePage";
 import { NotFoundPage, UnauthorizedPage } from "./pages/ErrorPages";
@@ -23,7 +24,7 @@ const queryClient = new QueryClient({
   },
 });
 
-function RequireAuth({ children, role }: { children: ReactNode; role?: "STAFF" | "ADMIN" }) {
+function RequireAuth({ children, role }: { children: ReactNode; role?: "STAFF" | "ADMIN" | "SUPERADMIN" }) {
   const { user, initialized } = useAuthStore();
   const location = useLocation();
 
@@ -37,6 +38,9 @@ function RequireAuth({ children, role }: { children: ReactNode; role?: "STAFF" |
     return <Navigate to="/unauthorized" replace />;
   }
   if (role === "ADMIN" && !user.memberships.some((m) => m.role === "ADMIN")) {
+    return <Navigate to="/unauthorized" replace />;
+  }
+  if (role === "SUPERADMIN" && !user.is_superadmin) {
     return <Navigate to="/unauthorized" replace />;
   }
   return <>{children}</>;
@@ -66,6 +70,7 @@ export function App() {
             <Route path="/profile" element={<RequireAuth><ProfilePage /></RequireAuth>} />
             <Route path="/staff" element={<RequireAuth role="STAFF"><StaffDashboard /></RequireAuth>} />
             <Route path="/admin" element={<RequireAuth role="ADMIN"><AdminDashboard /></RequireAuth>} />
+            <Route path="/superadmin" element={<RequireAuth role="SUPERADMIN"><SuperAdminDashboard /></RequireAuth>} />
             <Route path="/unauthorized" element={<UnauthorizedPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>

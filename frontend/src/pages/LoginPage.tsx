@@ -17,6 +17,7 @@ const DEMO_ACCOUNTS = [
   { label: "Hospital Staff", email: "staff.hospital@demo.queueless.dev", dest: "/staff" },
   { label: "Hospital Admin", email: "admin.hospital@demo.queueless.dev", dest: "/admin" },
   { label: "Bank Admin", email: "admin.bank@demo.queueless.dev", dest: "/admin" },
+  { label: "Platform Super Admin", email: "superadmin@demo.queueless.dev", dest: "/superadmin" },
 ];
 
 export function LoginPage() {
