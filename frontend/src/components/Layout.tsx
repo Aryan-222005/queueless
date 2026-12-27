@@ -117,13 +117,13 @@ export function AppLayout() {
               </>
             ) : (
               <>
-                <Link to="/how-it-works" className="hidden sm:inline-block px-3 py-1.5 text-sm font-medium text-slate-600 hover:text-navy-900">
+                <Link to="/how-it-works" className="hidden md:inline-block whitespace-nowrap px-3 py-1.5 text-sm font-medium text-slate-600 hover:text-navy-900">
                   How it works
                 </Link>
-                <Link to="/login" className="rounded-lg px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-100">
+                <Link to="/login" className="whitespace-nowrap shrink-0 rounded-lg px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-100">
                   Sign in
                 </Link>
-                <Link to="/register" className="rounded-lg bg-navy-900 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-navy-800">
+                <Link to="/register" className="whitespace-nowrap shrink-0 rounded-lg bg-navy-900 px-3 sm:px-3.5 py-1.5 text-xs sm:text-sm font-medium text-white hover:bg-navy-800">
                   Get started
                 </Link>
               </>

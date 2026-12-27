@@ -10,7 +10,7 @@ export function BrandMark({ compact = false }: { compact?: boolean }) {
         <path d="M30 22V30L35 33" stroke="#FFFFFF" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
       {!compact && (
-        <span className="text-[17px] font-semibold tracking-tight text-navy-900">
+        <span className="hidden sm:inline text-[17px] font-semibold tracking-tight text-navy-900">
           Queue<span className="text-teal-700">Less</span>
         </span>
       )}

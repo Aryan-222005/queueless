@@ -11,7 +11,7 @@ export function LocationPill() {
       type="button"
       onClick={() => setPickerOpen(true)}
       aria-label="Change location"
-      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-navy-900 hover:border-teal-500 hover:bg-white transition-colors max-w-[190px] sm:max-w-[240px]"
+      className="inline-flex min-w-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-navy-900 hover:border-teal-500 hover:bg-white transition-colors max-w-[155px] sm:max-w-[240px]"
     >
       <MapPin className="h-3.5 w-3.5 shrink-0 text-teal-700" />
       <span className="truncate">{location.label}</span>
