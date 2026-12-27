@@ -1,0 +1,445 @@
+"""Development-only demo seed script (repeatable & idempotent).
+
+Creates fictional registered organizations, departments, services, queues,
+counters, staff/admin/customer demo accounts, historical token records for
+analytics, and a small set of live waiting tokens.
+
+Refuses to run when ENVIRONMENT=production.
+"""
+
+import os
+import sys
+import uuid
+from datetime import UTC, datetime, timedelta
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from sqlalchemy import select  # noqa: E402
+
+from app.core.config import get_settings  # noqa: E402
+from app.core.db import SessionLocal  # noqa: E402
+from app.core.security import hash_password  # noqa: E402
+from app.models import (  # noqa: E402
+    CounterAssignment,
+    Department,
+    Favourite,
+    NotificationPreference,
+    Organization,
+    OrganizationMembership,
+    Queue,
+    Service,
+    ServiceCounter,
+    Token,
+    TokenEvent,
+    TokenSequence,
+    User,
+)
+from app.services.queue_read import local_service_date  # noqa: E402
+from app.workers.tasks import reconcile_redis  # noqa: E402
+
+DEMO_PASSWORD = "DemoPass123!"
+WEEKDAY_HOURS = {d: ["08:00", "21:00"] for d in ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]}
+
+
+def get_or_create_user(db, email: str, full_name: str, phone: str | None = None) -> User:
+    u = db.scalar(select(User).where(User.email == email))
+    if u:
+        return u
+    u = User(full_name=full_name, email=email, phone=phone, password_hash=hash_password(DEMO_PASSWORD))
+    db.add(u)
+    db.flush()
+    db.add(NotificationPreference(user_id=u.id))
+    return u
+
+
+def ensure_membership(db, org_id, user_id, role: str) -> None:
+    m = db.scalar(
+        select(OrganizationMembership).where(
+            OrganizationMembership.organization_id == org_id,
+            OrganizationMembership.user_id == user_id,
+        )
+    )
+    if not m:
+        db.add(OrganizationMembership(organization_id=org_id, user_id=user_id, role=role))
+
+
+def ensure_org(db, **kwargs) -> Organization:
+    o = db.scalar(select(Organization).where(Organization.slug == kwargs["slug"]))
+    if o:
+        return o
+    o = Organization(**kwargs, is_demo=True)
+    db.add(o)
+    db.flush()
+    return o
+
+
+def ensure_dept(db, org_id, code: str, name: str, location_note: str, description: str) -> Department:
+    d = db.scalar(
+        select(Department).where(Department.organization_id == org_id, Department.department_code == code)
+    )
+    if d:
+        return d
+    d = Department(
+        organization_id=org_id,
+        department_code=code,
+        name=name,
+        location_note=location_note,
+        description=description,
+        operating_hours=WEEKDAY_HOURS,
+    )
+    db.add(d)
+    db.flush()
+    return d
+
+
+def ensure_service_and_queue(
+    db,
+    dept_id,
+    code: str,
+    name: str,
+    description: str,
+    *,
+    config: dict | None = None,
+    duration: int = 8,
+    capacity: int = 120,
+    check_in_buffer: int = 5,
+    grace: int = 5,
+    requires_check_in: bool = True,
+    priority_categories: list[str] | None = None,
+) -> tuple[Service, Queue]:
+    s = db.scalar(select(Service).where(Service.department_id == dept_id, Service.service_code == code))
+    if not s:
+        s = Service(
+            department_id=dept_id,
+            service_code=code,
+            name=name,
+            description=description,
+            service_configuration=config or {},
+        )
+        db.add(s)
+        db.flush()
+    q = db.scalar(select(Queue).where(Queue.service_id == s.id))
+    if not q:
+        q = Queue(
+            service_id=s.id,
+            name=name,
+            token_prefix=code[:6],
+            status="OPEN",
+            maximum_capacity=capacity,
+            default_service_duration=duration,
+            check_in_buffer=check_in_buffer,
+            no_show_grace_period=grace,
+            requires_check_in=requires_check_in,
+            priority_configuration={
+                "enabled": bool(priority_categories),
+                "categories": priority_categories or [],
+                "max_consecutive": 2,
+            },
+        )
+        db.add(q)
+        db.flush()
+    return s, q
+
+
+def ensure_counter(db, dept_id, name: str, status: str, staff_id, queue_ids: list) -> ServiceCounter:
+    c = db.scalar(
+        select(ServiceCounter).where(ServiceCounter.department_id == dept_id, ServiceCounter.counter_name == name)
+    )
+    if not c:
+        c = ServiceCounter(department_id=dept_id, counter_name=name, status=status)
+        db.add(c)
+        db.flush()
+    for qid in queue_ids:
+        a = db.scalar(
+            select(CounterAssignment).where(
+                CounterAssignment.counter_id == c.id,
+                CounterAssignment.staff_id == staff_id,
+                CounterAssignment.queue_id == qid,
+            )
+        )
+        if not a:
+            db.add(CounterAssignment(counter_id=c.id, staff_id=staff_id, queue_id=qid))
+    return c
+
+
+def seed_history(db, queue: Queue, counter: ServiceCounter, customers: list[User], staff: User, tz: str) -> None:
+    """Seed deterministic historical completed/cancelled/no-show tokens for analytics (idempotent)."""
+    existing = db.scalar(select(Token.id).where(Token.queue_id == queue.id).limit(1))
+    if existing:
+        return
+    now = datetime.now(UTC)
+    today = local_service_date(tz, now)
+    # 5 past days of history
+    for days_ago in range(5, 0, -1):
+        day = today - timedelta(days=days_ago)
+        base_dt = datetime(day.year, day.month, day.day, 4, 30, tzinfo=UTC)  # ~10:00 IST
+        seq = 0
+        for i, cust in enumerate(customers):
+            seq += 1
+            created = base_dt + timedelta(minutes=i * 18 + (days_ago * 7) % 25)
+            wait_min = 6 + (i * 3 + days_ago) % 14
+            svc_min = max(3, queue.default_service_duration - 2 + (i + days_ago) % 5)
+            status = "COMPLETED"
+            if i == len(customers) - 1 and days_ago % 2 == 0:
+                status = "NO_SHOW"
+            elif i == len(customers) - 2 and days_ago == 3:
+                status = "CANCELLED"
+
+            called = created + timedelta(minutes=wait_min) if status != "CANCELLED" else None
+            checked = called + timedelta(minutes=1) if status == "COMPLETED" else None
+            started = checked + timedelta(seconds=30) if status == "COMPLETED" else None
+            completed = started + timedelta(minutes=svc_min) if status == "COMPLETED" else None
+            cancelled = created + timedelta(minutes=4) if status == "CANCELLED" else None
+            no_show = called + timedelta(minutes=queue.no_show_grace_period) if status == "NO_SHOW" else None
+
+            tok = Token(
+                id=uuid.uuid4(),
+                queue_id=queue.id,
+                user_id=cust.id,
+                assigned_counter_id=counter.id if status != "CANCELLED" else None,
+                token_number=f"{queue.token_prefix}-{seq:03d}",
+                sequence_number=seq,
+                service_date=day,
+                status=status,
+                queue_position_key=created,
+                created_at=created,
+                called_at=called,
+                checked_in_at=checked,
+                service_started_at=started,
+                completed_at=completed,
+                cancelled_at=cancelled,
+                no_show_at=no_show,
+            )
+            db.add(tok)
+            db.flush()
+            db.add(
+                TokenEvent(
+                    token_id=tok.id,
+                    previous_status=None,
+                    new_status="WAITING",
+                    performed_by=cust.id,
+                    event_timestamp=created,
+                    event_metadata={"demo_seed": True},
+                )
+            )
+            if status != "WAITING":
+                db.add(
+                    TokenEvent(
+                        token_id=tok.id,
+                        previous_status="WAITING",
+                        new_status=status,
+                        performed_by=staff.id if status != "CANCELLED" else cust.id,
+                        event_timestamp=completed or no_show or cancelled or created,
+                        event_metadata={"demo_seed": True},
+                    )
+                )
+        db.merge(TokenSequence(queue_id=queue.id, service_date=day, last_value=seq))
+
+    # Today: 3 waiting customers (not the primary demo customer so they can book cleanly!)
+    seq_today = 0
+    for i, cust in enumerate(customers[:3]):
+        seq_today += 1
+        created = now - timedelta(minutes=18 - i * 5)
+        tok = Token(
+            id=uuid.uuid4(),
+            queue_id=queue.id,
+            user_id=cust.id,
+            token_number=f"{queue.token_prefix}-{seq_today:03d}",
+            sequence_number=seq_today,
+            service_date=today,
+            status="WAITING",
+            queue_position_key=created,
+            created_at=created,
+        )
+        db.add(tok)
+        db.flush()
+        db.add(
+            TokenEvent(
+                token_id=tok.id,
+                previous_status=None,
+                new_status="WAITING",
+                performed_by=cust.id,
+                event_timestamp=created,
+                event_metadata={"demo_seed": True},
+            )
+        )
+    db.merge(TokenSequence(queue_id=queue.id, service_date=today, last_value=seq_today))
+
+
+def main() -> None:
+    if get_settings().environment == "production":
+        print("Refusing to run demo seed in production environment.", file=sys.stderr)
+        sys.exit(1)
+
+    with SessionLocal() as db:
+        # Primary demo accounts
+        customer = get_or_create_user(db, "customer@demo.queueless.dev", "Aarav Sharma", "+91-9876543210")
+        hosp_staff = get_or_create_user(db, "staff.hospital@demo.queueless.dev", "Meera Nair")
+        hosp_admin = get_or_create_user(db, "admin.hospital@demo.queueless.dev", "Dr. Vikram Deshmukh")
+        bank_staff = get_or_create_user(db, "staff.bank@demo.queueless.dev", "Rohan Kulkarni")
+        bank_admin = get_or_create_user(db, "admin.bank@demo.queueless.dev", "Priya Menon")
+        uni_staff = get_or_create_user(db, "staff.university@demo.queueless.dev", "Suresh Iyer")
+        gov_staff = get_or_create_user(db, "staff.gov@demo.queueless.dev", "Kavita Joshi")
+
+        # Background customers for active queues & history
+        bg_customers = [
+            get_or_create_user(db, f"visitor{i}@demo.queueless.dev", name)
+            for i, name in enumerate(
+                ["Neha Verma", "Karthik Reddy", "Anjali Gupta", "Siddharth Rao", "Divya Patel", "Rahul Bhat"], start=1
+            )
+        ]
+
+        # 1. Hospital
+        hosp = ensure_org(
+            db,
+            name="St. Jude Community Hospital",
+            slug="st-jude-hospital-demo",
+            organization_type="HOSPITAL",
+            description="Fictional demonstration multi-specialty outpatient clinic.",
+            physical_address="42 MG Road, Shivajinagar, Bengaluru 560001",
+            locality="MG Road, Bengaluru",
+            latitude=12.9756,
+            longitude=77.6066,
+            timezone="Asia/Kolkata",
+            contact_phone="+91-80-4000-1100",
+            late_policy={"allow_extension_requests": True, "max_extension_minutes": 15},
+        )
+        ensure_membership(db, hosp.id, hosp_admin.id, "ADMIN")
+        ensure_membership(db, hosp.id, hosp_staff.id, "STAFF")
+
+        d_opd = ensure_dept(db, hosp.id, "OPD", "General OPD", "Ground Floor, Wing A", "General medicine consultations")
+        d_diag = ensure_dept(db, hosp.id, "DIAG", "Diagnostics", "First Floor, Lab Block", "Blood tests and imaging")
+        d_phar = ensure_dept(db, hosp.id, "PHAR", "Pharmacy", "Ground Floor, Near Exit", "Outpatient prescription desk")
+
+        s_opd, q_opd = ensure_service_and_queue(
+            db, d_opd.id, "OPD", "General Consultation", "Outpatient physician consultation",
+            config={"provider_name": "Dr. Ananya Rao", "room": "Consultation Room 2"},
+            duration=10, check_in_buffer=5, grace=5,
+            priority_categories=["Senior citizen", "Pregnancy", "Clinician referral"],
+        )
+        s_diag, q_diag = ensure_service_and_queue(
+            db, d_diag.id, "LAB", "Diagnostics & Blood Collection", "Fasting and routine sample collection",
+            config={"provider_name": "Lab Desk A", "room": "Lab Bay 1"}, duration=7,
+        )
+        s_phar, q_phar = ensure_service_and_queue(
+            db, d_phar.id, "PHR", "Pharmacy Pickup", "Prescription dispensing counter",
+            config={"room": "Pharmacy Window 1"}, duration=5, requires_check_in=False,
+        )
+        c_opd1 = ensure_counter(db, d_opd.id, "Room 2 (Dr. Rao)", "OPEN", hosp_staff.id, [q_opd.id])
+        ensure_counter(db, d_opd.id, "Room 3 (Dr. Sen)", "OPEN", hosp_admin.id, [q_opd.id])
+        c_diag1 = ensure_counter(db, d_diag.id, "Lab Bay 1", "OPEN", hosp_staff.id, [q_diag.id])
+        c_phar1 = ensure_counter(db, d_phar.id, "Pharmacy Window 1", "OPEN", hosp_staff.id, [q_phar.id])
+
+        # 2. Bank
+        bank = ensure_org(
+            db,
+            name="Deccan Metro Bank — Indiranagar",
+            slug="deccan-metro-bank-demo",
+            organization_type="BANK",
+            description="Fictional demonstration retail banking branch.",
+            physical_address="100 Feet Road, HAL 2nd Stage, Indiranagar, Bengaluru 560038",
+            locality="Indiranagar, Bengaluru",
+            latitude=12.9784,
+            longitude=77.6408,
+            timezone="Asia/Kolkata",
+            contact_phone="+91-80-4000-2200",
+            late_policy={"allow_extension_requests": True, "max_extension_minutes": 10},
+        )
+        ensure_membership(db, bank.id, bank_admin.id, "ADMIN")
+        ensure_membership(db, bank.id, bank_staff.id, "STAFF")
+
+        d_teller = ensure_dept(db, bank.id, "TEL", "Teller Operations", "Main Hall, Counters 1–3", "Cash services")
+        d_acct = ensure_dept(db, bank.id, "ACC", "Account Services", "Main Hall, Desks 4–6", "KYC and loans")
+
+        s_cash, q_cash = ensure_service_and_queue(
+            db, d_teller.id, "CSH", "Cash Deposit & Withdrawal", "Over-the-counter cash transactions",
+            config={"documents_hint": "Passbook or cheque book"}, duration=6, requires_check_in=False,
+            priority_categories=["Senior citizen", "Person with disability"],
+        )
+        s_kyc, q_kyc = ensure_service_and_queue(
+            db, d_acct.id, "KYC", "KYC Update", "Address & identity verification",
+            config={"documents_hint": "Original photo ID and address proof"}, duration=9,
+            priority_categories=["Senior citizen", "Person with disability"],
+        )
+        s_loan, q_loan = ensure_service_and_queue(
+            db, d_acct.id, "LON", "Loan Enquiries", "Home, education, and personal loan desk",
+            config={"documents_hint": "Income proof"}, duration=12,
+        )
+        c_cash = ensure_counter(db, d_teller.id, "Counter 1", "OPEN", bank_staff.id, [q_cash.id])
+        c_kyc = ensure_counter(db, d_acct.id, "Desk 4", "OPEN", bank_staff.id, [q_kyc.id, q_loan.id])
+
+        # 3. University
+        uni = ensure_org(
+            db,
+            name="Karnataka Technical University",
+            slug="ktu-campus-demo",
+            organization_type="UNIVERSITY",
+            description="Fictional demonstration university student services.",
+            physical_address="Admin Block, Malleshwaram, Bengaluru 560003",
+            locality="Malleshwaram, Bengaluru",
+            latitude=13.0031,
+            longitude=77.5643,
+            timezone="Asia/Kolkata",
+            contact_phone="+91-80-4000-3300",
+        )
+        ensure_membership(db, uni.id, uni_staff.id, "ADMIN")
+        d_uacc = ensure_dept(db, uni.id, "ACC", "Accounts Office", "Admin Block, Room 104", "Tuition and fee receipts")
+        d_ureg = ensure_dept(db, uni.id, "REG", "Registrar Office", "Admin Block, Room 201", "Certificates & transcripts")
+        d_uexm = ensure_dept(db, uni.id, "EXM", "Examination Department", "Exam Wing, Ground Floor", "Hall tickets & marks")
+        d_ulib = ensure_dept(db, uni.id, "LIB", "Library Helpdesk", "Central Library Entrance", "ID cards & clearance")
+
+        _, q_uacc = ensure_service_and_queue(db, d_uacc.id, "FEE", "Fee & Accounts Desk", "Tuition and scholarship queries", duration=6)
+        _, q_ureg = ensure_service_and_queue(db, d_ureg.id, "REG", "Transcripts & Registrar", "Bonafide and transcript requests", duration=8)
+        _, q_uexm = ensure_service_and_queue(db, d_uexm.id, "EXM", "Exam Cell", "Revaluation and grade sheets", duration=7)
+        _, q_ulib = ensure_service_and_queue(db, d_ulib.id, "LIB", "Library Helpdesk", "No-dues and card issue", duration=4, requires_check_in=False)
+        c_uni = ensure_counter(db, d_uacc.id, "Accounts Window 1", "OPEN", uni_staff.id, [q_uacc.id, q_ureg.id, q_uexm.id, q_ulib.id])
+
+        # 4. Government service centre
+        gov = ensure_org(
+            db,
+            name="Civic Seva Centre — Koramangala",
+            slug="civic-seva-koramangala-demo",
+            organization_type="GOVERNMENT",
+            description="Fictional demonstration citizen service centre.",
+            physical_address="80 Feet Road, 4th Block, Koramangala, Bengaluru 560034",
+            locality="Koramangala, Bengaluru",
+            latitude=12.9352,
+            longitude=77.6245,
+            timezone="Asia/Kolkata",
+            contact_phone="+91-80-4000-4400",
+            late_policy={"allow_extension_requests": False, "max_extension_minutes": 0},
+        )
+        ensure_membership(db, gov.id, gov_staff.id, "ADMIN")
+        d_gdoc = ensure_dept(db, gov.id, "DOC", "Citizen Services", "Hall B, Windows 1–4", "Document & certificate services")
+        _, q_gver = ensure_service_and_queue(
+            db, d_gdoc.id, "VER", "Document Verification", "Address and identity verification",
+            config={"documents_hint": "Bring original ID + 1 photocopy"}, duration=9,
+        )
+        _, q_gcer = ensure_service_and_queue(
+            db, d_gdoc.id, "CRT", "Certificate Collection", "Collect approved certificates",
+            config={"documents_hint": "Acknowledgement slip"}, duration=5, requires_check_in=False,
+        )
+        c_gov = ensure_counter(db, d_gdoc.id, "Window 1", "OPEN", gov_staff.id, [q_gver.id, q_gcer.id])
+
+        # Seed history & today's waiting tokens
+        seed_history(db, q_opd, c_opd1, bg_customers, hosp_staff, hosp.timezone)
+        seed_history(db, q_diag, c_diag1, bg_customers, hosp_staff, hosp.timezone)
+        seed_history(db, q_phar, c_phar1, bg_customers, hosp_staff, hosp.timezone)
+        seed_history(db, q_cash, c_cash, bg_customers, bank_staff, bank.timezone)
+        seed_history(db, q_kyc, c_kyc, bg_customers, bank_staff, bank.timezone)
+        seed_history(db, q_uacc, c_uni, bg_customers, uni_staff, uni.timezone)
+        seed_history(db, q_gver, c_gov, bg_customers, gov_staff, gov.timezone)
+
+        # Give primary demo customer one favourite for immediate quick-repeat UX
+        fav = db.scalar(select(Favourite).where(Favourite.user_id == customer.id, Favourite.service_id == s_opd.id))
+        if not fav:
+            db.add(Favourite(user_id=customer.id, service_id=s_opd.id))
+
+        db.commit()
+
+    rebuilt = reconcile_redis()
+    print(f"Seed complete (reconciled {rebuilt} queues in Redis).")
+
+
+if __name__ == "__main__":
+    main()

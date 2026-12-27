@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Offline — QueueLess</title>
+    <style>
+      body { font-family: Inter, system-ui, sans-serif; background: #F8FAFC; color: #0F172A; display: grid; place-items: center; min-height: 100vh; margin: 0; padding: 24px; }
+      .box { max-width: 400px; background: #fff; border: 1px solid #E2E8F0; border-radius: 12px; padding: 28px; }
+      h1 { font-size: 1.25rem; margin: 0 0 8px; }
+      p { color: #475569; line-height: 1.5; font-size: 0.95rem; margin: 0 0 20px; }
+      button { background: #0F172A; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-weight: 500; cursor: pointer; }
+    </style>
+  </head>
+  <body>
+    <div class="box">
+      <h1>You're offline</h1>
+      <p>QueueLess needs a connection for live queue positions, token booking, and arrival estimates. Previously viewed queue data may be outdated.</p>
+      <button onclick="location.reload()">Try again</button>
+    </div>
+  </body>
+</html>

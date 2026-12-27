@@ -1,0 +1,387 @@
+import { useCallback, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Check, CheckCircle2, Clock, Pause, Play, RefreshCw, RotateCcw, UserCheck, UserX, Wifi } from "lucide-react";
+import { api, ApiError } from "../services/api";
+import { useQueueSocket } from "../services/ws";
+import { TokenStatusBadge } from "../components/StatusBadge";
+
+export function StaffDashboard() {
+  const qc = useQueryClient();
+  const [selectedCounterId, setSelectedCounterId] = useState<string>("");
+  const [selectedQueueId, setSelectedQueueId] = useState<string>("");
+  const [bannerError, setBannerError] = useState<string | null>(null);
+
+  const { data: wsData, isLoading, error } = useQuery({
+    queryKey: ["staff-workspace"],
+    queryFn: () => api<{ counters: any[] }>("/staff/workspace"),
+    refetchInterval: 20_000,
+  });
+
+  const counters = useMemo(() => wsData?.counters || [], [wsData?.counters]);
+  const counter = counters.find((c) => c.id === selectedCounterId) || counters[0];
+  const activeQueue = counter?.queues.find((q: any) => q.id === selectedQueueId) || counter?.queues[0];
+
+  const queueIds = useMemo(
+    () => counters.flatMap((c: any) => c.queues.map((q: any) => q.id)),
+    [counters]
+  );
+
+  const onWsEvent = useCallback(() => {
+    qc.invalidateQueries({ queryKey: ["staff-workspace"] });
+    qc.invalidateQueries({ queryKey: ["staff-waiting"] });
+    qc.invalidateQueries({ queryKey: ["staff-late"] });
+    qc.invalidateQueries({ queryKey: ["staff-activity"] });
+  }, [qc]);
+
+  const wsStatus = useQueueSocket(queueIds, onWsEvent, onWsEvent);
+
+  const { data: waitingData } = useQuery({
+    queryKey: ["staff-waiting", activeQueue?.id],
+    queryFn: () => api<{ items: any[] }>(`/staff/queues/${activeQueue.id}/waiting`),
+    enabled: Boolean(activeQueue?.id),
+    refetchInterval: 15_000,
+  });
+
+  const { data: lateData } = useQuery({
+    queryKey: ["staff-late"],
+    queryFn: () => api<{ items: any[] }>("/staff/late-requests"),
+    enabled: counters.length > 0,
+  });
+
+  const { data: activity } = useQuery({
+    queryKey: ["staff-activity"],
+    queryFn: () => api<any>("/staff/activity"),
+    enabled: counters.length > 0,
+  });
+
+  const runAction = useMutation({
+    mutationFn: ({ path, body }: { path: string; body?: any }) => api(path, { method: "POST", body }),
+    onSuccess: () => {
+      setBannerError(null);
+      onWsEvent();
+    },
+    onError: (err) => setBannerError(err instanceof ApiError ? err.message : "Action failed."),
+  });
+
+  if (isLoading) {
+    return <div className="mx-auto max-w-6xl px-4 py-8"><div className="h-64 animate-pulse rounded-xl bg-white border border-slate-200" /></div>;
+  }
+
+  if (error || !counter) {
+    return (
+      <div className="mx-auto max-w-2xl px-4 py-12 text-center space-y-2">
+        <h1 className="text-xl font-bold text-navy-900">Staff Desk</h1>
+        <p className="text-sm text-slate-600">No counters are currently assigned to your account.</p>
+      </div>
+    );
+  }
+
+  const cur = counter.current;
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-6 space-y-6">
+      {/* Header & Counter Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
+            {counter.organization.name} · {counter.department}
+          </p>
+          <h1 className="text-xl font-bold text-navy-900 flex items-center gap-2">
+            Staff Desk
+            <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-xs font-normal text-slate-600">
+              <Wifi className={`h-3 w-3 ${wsStatus === "connected" ? "text-emerald-600" : "text-amber-500"}`} />
+              {wsStatus === "connected" ? "Live" : "Syncing"}
+            </span>
+          </h1>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {counters.length > 1 && (
+            <select
+              aria-label="Select counter"
+              value={counter.id}
+              onChange={(e) => {
+                setSelectedCounterId(e.target.value);
+                setSelectedQueueId("");
+              }}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-navy-900"
+            >
+              {counters.map((c: any) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.status})
+                </option>
+              ))}
+            </select>
+          )}
+          <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
+            {(["OPEN", "PAUSED", "CLOSED"] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                disabled={runAction.isPending}
+                onClick={() => runAction.mutate({ path: `/staff/counters/${counter.id}/status`, body: { status: st } })}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium ${
+                  counter.status === st ? "bg-navy-900 text-white" : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                {st}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {bannerError && (
+        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+          {bannerError}
+        </div>
+      )}
+
+      <div className="grid gap-6 lg:grid-cols-12">
+        {/* Left: Current Customer & Primary Action */}
+        <div className="lg:col-span-7 space-y-5">
+          <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-600 uppercase tracking-wider">
+                {counter.name} — Current Customer
+              </h2>
+              <span className={`text-xs font-semibold ${counter.status === "OPEN" ? "text-emerald-700" : "text-amber-700"}`}>
+                Counter {counter.status}
+              </span>
+            </div>
+
+            {cur ? (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <p className="text-4xl font-bold tracking-tight text-navy-900">{cur.token_number}</p>
+                    <p className="mt-1 text-base font-medium text-slate-800">{cur.customer}</p>
+                    <p className="text-xs text-slate-500">
+                      {cur.queue_name}
+                      {cur.priority_category ? ` · Priority: ${cur.priority_category}` : ""}
+                    </p>
+                  </div>
+                  <TokenStatusBadge status={cur.status} />
+                </div>
+
+                {/* State-driven primary & secondary controls */}
+                <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100">
+                  {cur.status === "CALLED" && cur.requires_check_in && (
+                    <button
+                      type="button"
+                      disabled={runAction.isPending}
+                      onClick={() => runAction.mutate({ path: `/staff/tokens/${cur.id}/check-in` })}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-teal-600 disabled:opacity-50"
+                    >
+                      <UserCheck className="h-4 w-4" /> Confirm Check-in
+                    </button>
+                  )}
+                  {(cur.status === "CHECKED_IN" || (cur.status === "CALLED" && !cur.requires_check_in)) && (
+                    <button
+                      type="button"
+                      disabled={runAction.isPending}
+                      onClick={() => runAction.mutate({ path: `/staff/tokens/${cur.id}/start` })}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-navy-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-navy-800 disabled:opacity-50"
+                    >
+                      <Play className="h-4 w-4" /> Start Service
+                    </button>
+                  )}
+                  {cur.status === "SERVING" && (
+                    <button
+                      type="button"
+                      disabled={runAction.isPending}
+                      onClick={() => runAction.mutate({ path: `/staff/tokens/${cur.id}/complete` })}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-5 py-2.5 text-sm font-medium text-white hover:bg-emerald-600 disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="h-4 w-4" /> Complete Service
+                    </button>
+                  )}
+                  {["CALLED", "CHECKED_IN"].includes(cur.status) && (
+                    <button
+                      type="button"
+                      disabled={runAction.isPending}
+                      onClick={() => runAction.mutate({ path: `/staff/tokens/${cur.id}/requeue` })}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" /> Requeue
+                    </button>
+                  )}
+                  {cur.status === "CALLED" && (
+                    <button
+                      type="button"
+                      disabled={runAction.isPending}
+                      onClick={() => runAction.mutate({ path: `/staff/tokens/${cur.id}/no-show` })}
+                      className="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-medium text-red-700 hover:bg-red-50"
+                    >
+                      <UserX className="h-3.5 w-3.5" /> Mark No-show
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="py-6 text-center space-y-4">
+                <p className="text-sm text-slate-500">No customer currently called at {counter.name}.</p>
+                <button
+                  type="button"
+                  disabled={counter.status !== "OPEN" || runAction.isPending}
+                  onClick={() => runAction.mutate({ path: `/staff/counters/${counter.id}/call-next` })}
+                  className="inline-flex items-center gap-2 rounded-lg bg-navy-900 px-6 py-3 text-sm font-semibold text-white hover:bg-navy-800 disabled:opacity-50"
+                >
+                  {runAction.isPending ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+                  Call Next Customer
+                </button>
+              </div>
+            )}
+          </section>
+
+          {/* Waiting Queue List */}
+          <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-5 py-3.5">
+              <div className="flex items-center gap-2 overflow-x-auto">
+                {counter.queues.map((q: any) => (
+                  <button
+                    key={q.id}
+                    type="button"
+                    onClick={() => setSelectedQueueId(q.id)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                      activeQueue?.id === q.id ? "bg-slate-100 text-navy-900" : "text-slate-500 hover:text-navy-900"
+                    }`}
+                  >
+                    {q.name} ({q.summary.waiting})
+                  </button>
+                ))}
+              </div>
+              <span className="text-xs text-slate-500">
+                Est. wait: {activeQueue?.summary.estimated_wait_minutes != null ? `${activeQueue.summary.estimated_wait_minutes} min` : "—"}
+              </span>
+            </div>
+
+            {!waitingData?.items.length ? (
+              <p className="p-6 text-center text-sm text-slate-500">No customers waiting in this queue.</p>
+            ) : (
+              <ul className="divide-y divide-slate-100">
+                {waitingData.items.map((t: any, idx: number) => (
+                  <li key={t.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3">
+                    <div className="flex items-center gap-3">
+                      <span className="w-6 text-xs font-medium text-slate-400">#{idx + 1}</span>
+                      <span className="text-sm font-bold text-navy-900">{t.token_number}</span>
+                      <span className="text-sm text-slate-700">{t.customer}</span>
+                      {t.priority_category && (
+                        <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-900">
+                          {t.priority_category}
+                        </span>
+                      )}
+                    </div>
+                    {activeQueue?.priority_enabled && (
+                      <select
+                        aria-label={`Priority for ${t.token_number}`}
+                        value={t.priority_category || ""}
+                        onChange={(e) =>
+                          runAction.mutate({
+                            path: `/staff/tokens/${t.id}/priority`,
+                            body: { category: e.target.value || null },
+                          })
+                        }
+                        className="rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700"
+                      >
+                        <option value="">Regular</option>
+                        {activeQueue.priority_categories.map((cat: string) => (
+                          <option key={cat} value={cat}>{cat}</option>
+                        ))}
+                      </select>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+
+        {/* Right: Late Requests & Personal Stats */}
+        <div className="lg:col-span-5 space-y-5">
+          {/* Running-late requests */}
+          <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+            <h2 className="text-sm font-semibold text-navy-900 flex items-center gap-1.5">
+              <Clock className="h-4 w-4 text-teal-700" /> Running-late requests ({lateData?.items.length || 0})
+            </h2>
+            {!lateData?.items.length ? (
+              <p className="text-xs text-slate-500">No pending grace-period extension requests.</p>
+            ) : (
+              <ul className="space-y-3">
+                {lateData.items.map((r: any) => (
+                  <li key={r.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-bold text-navy-900">
+                        {r.token.token_number} · {r.token.customer}
+                      </span>
+                      <span className="text-xs font-medium text-amber-800">+{r.minutes} min</span>
+                    </div>
+                    {r.message && <p className="text-xs text-slate-600">&ldquo;{r.message}&rdquo;</p>}
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        disabled={runAction.isPending}
+                        onClick={() => runAction.mutate({ path: `/staff/late-requests/${r.id}/decision`, body: { approve: true } })}
+                        className="inline-flex items-center gap-1 rounded-md bg-teal-700 px-3 py-1 text-xs font-medium text-white hover:bg-teal-600"
+                      >
+                        <Check className="h-3.5 w-3.5" /> Approve
+                      </button>
+                      <button
+                        type="button"
+                        disabled={runAction.isPending}
+                        onClick={() => runAction.mutate({ path: `/staff/late-requests/${r.id}/decision`, body: { approve: false } })}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        <Pause className="h-3.5 w-3.5" /> Decline
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {/* Personal 24h metrics */}
+          {activity && (
+            <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+              <h2 className="text-sm font-semibold text-navy-900">Your last 24 hours</h2>
+              <div className="grid grid-cols-3 gap-2.5 text-center">
+                <div className="rounded-lg bg-slate-50 p-2.5">
+                  <p className="text-xs text-slate-500">Completed</p>
+                  <p className="text-lg font-bold text-navy-900">{activity.completed}</p>
+                </div>
+                <div className="rounded-lg bg-slate-50 p-2.5">
+                  <p className="text-xs text-slate-500">Avg service</p>
+                  <p className="text-lg font-bold text-navy-900">
+                    {activity.avg_service_minutes != null ? `${activity.avg_service_minutes}m` : "—"}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-slate-50 p-2.5">
+                  <p className="text-xs text-slate-500">No-shows</p>
+                  <p className="text-lg font-bold text-navy-900">{activity.no_shows}</p>
+                </div>
+              </div>
+              {activity.recent.length > 0 && (
+                <div className="space-y-1.5 border-t border-slate-100 pt-3">
+                  <p className="text-xs font-medium text-slate-500">Recent activity</p>
+                  <ul className="space-y-1 text-xs text-slate-600 max-h-48 overflow-y-auto">
+                    {activity.recent.slice(0, 8).map((ev: any, i: number) => (
+                      <li key={i} className="flex justify-between gap-2">
+                        <span>
+                          <strong>{ev.token_number}</strong> → {ev.to}
+                        </span>
+                        <span className="text-slate-400">
+                          {new Date(ev.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

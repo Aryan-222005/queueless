@@ -1,0 +1,93 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-queueless}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-queueless}
+      POSTGRES_DB: ${POSTGRES_DB:-queueless}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-queueless} -d ${POSTGRES_DB:-queueless}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://queueless:queueless@postgres:5432/queueless}
+      REDIS_URL: ${REDIS_URL:-redis://valkey:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://valkey:6379/1}
+      ROUTING_PROVIDER: ${ROUTING_PROVIDER:-simulation}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost:5173}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    build: ./backend
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://queueless:queueless@postgres:5432/queueless}
+      REDIS_URL: ${REDIS_URL:-redis://valkey:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://valkey:6379/1}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+
+  beat:
+    build: ./backend
+    command: ["celery", "-A", "app.workers.celery_app", "beat", "--loglevel=info"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://queueless:queueless@postgres:5432/queueless}
+      REDIS_URL: ${REDIS_URL:-redis://valkey:6379/0}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://valkey:6379/1}
+    depends_on:
+      valkey:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "8080:80"
+
+  # Optional self-hosted OSRM routing engine (run with: docker compose --profile osrm up)
+  # Requires preprocessed regional .osrm files under ./infrastructure/osrm-data/
+  osrm:
+    image: ghcr.io/project-osrm/osrm-backend:v5.27.1
+    profiles: ["osrm"]
+    command: ["osrm-routed", "--algorithm", "mld", "/data/region.osrm"]
+    volumes:
+      - ./infrastructure/osrm-data:/data:ro
+    ports:
+      - "5000:5000"
+
+volumes:
+  pg_data:
