@@ -3,7 +3,7 @@ import L from "leaflet";
 import type { DiscoveryPlace, OrganizationItem } from "../types/api";
 
 interface Props {
-  userLocation: { lat: number; lng: number; label: string };
+  userLocation: { lat: number; lng: number; label: string; accuracyM?: number | null };
   organizations: OrganizationItem[];
   places: DiscoveryPlace[];
   routeGeometry?: [number, number][] | null;
@@ -25,7 +25,7 @@ export default function DiscoveryMap({ userLocation, organizations, places, rout
 
   useEffect(() => {
     if (!elRef.current || mapRef.current) return;
-    const map = L.map(elRef.current, { center: [userLocation.lat, userLocation.lng], zoom: 13 });
+    const map = L.map(elRef.current, { center: [userLocation.lat, userLocation.lng], zoom: 14 });
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
       maxZoom: 19,
@@ -46,8 +46,17 @@ export default function DiscoveryMap({ userLocation, organizations, places, rout
     group.clearLayers();
 
     const pts: [number, number][] = [[userLocation.lat, userLocation.lng]];
+    if (userLocation.accuracyM && userLocation.accuracyM > 0) {
+      L.circle([userLocation.lat, userLocation.lng], {
+        radius: userLocation.accuracyM,
+        color: "#0D9488",
+        fillColor: "#14B8A6",
+        fillOpacity: 0.12,
+        weight: 1.5,
+      }).addTo(group);
+    }
     L.marker([userLocation.lat, userLocation.lng], { icon: markerIcon("#0F172A", "U") })
-      .bindPopup(`<strong>Your location</strong><br/>${userLocation.label}`)
+      .bindPopup(`<strong>Your confirmed location</strong><br/>${userLocation.label}`)
       .addTo(group);
 
     for (const o of organizations) {

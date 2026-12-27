@@ -130,14 +130,15 @@ def discover_nearby_places(
     radius_m: int = 5000,
     category: str | None = None,
     q: str | None = None,
+    fresh: bool = False,
 ) -> dict[str, Any]:
     """Fetch real-world establishments from OpenStreetMap Overpass API with mirror failover & caching."""
     s = get_settings()
     radius_m = min(max(radius_m, 500), 15_000)
-    # Round coordinates to ~500m grid for cache sharing without storing exact user GPS
-    grid_lat, grid_lng = round(lat, 2), round(lng, 2)
-    cache_key = f"places:{grid_lat}:{grid_lng}:{radius_m}:{category or 'ALL'}"
-    cached_raw = cache_get(cache_key)
+    # Round to 3 decimals (~110m) so cache keys stay tight while avoiding exact-point keys
+    grid_lat, grid_lng = round(lat, 3), round(lng, 3)
+    cache_key = f"places:v2:{grid_lat:.3f}:{grid_lng:.3f}:{radius_m}:{category or 'ALL'}"
+    cached_raw = None if fresh else cache_get(cache_key)
 
     if cached_raw is not None:
         items = _parse_elements(cached_raw, lat, lng, q)
@@ -172,39 +173,47 @@ def discover_nearby_places(
     return {"available": False, "reason": last_err, "source": "openstreetmap", "items": []}
 
 
-def reverse_geocode(lat: float, lng: float) -> dict[str, Any]:
-    """Resolve coordinates to human-readable city and locality using Nominatim (cached)."""
+def reverse_geocode(lat: float, lng: float, *, fresh: bool = False) -> dict[str, Any]:
+    """Resolve coordinates to street/neighbourhood + city using Nominatim zoom=18.
+
+    Uses zoom=18 (instead of 14) so Nominatim resolves the actual street/neighbourhood
+    rather than snapping to a distant city-level suburb node (which can be 5-8 km off).
+    Always echoes the exact requested lat/lng back so callers never drift to cached coords.
+    """
     s = get_settings()
-    key = f"revgeo:{lat:.3f}:{lng:.3f}"
-    cached = cache_get(key)
+    key = f"revgeo:v2:{lat:.4f}:{lng:.4f}"
+    cached = None if fresh else cache_get(key)
     if cached is not None:
-        return cached
+        return cached | {"latitude": lat, "longitude": lng}
     try:
         resp = httpx.get(
             f"{s.nominatim_url}/reverse",
-            params={"lat": f"{lat:.5f}", "lon": f"{lng:.5f}", "format": "jsonv2", "zoom": 14},
+            params={"lat": f"{lat:.6f}", "lon": f"{lng:.6f}", "format": "jsonv2", "zoom": 18, "addressdetails": 1},
             headers={"User-Agent": s.osm_user_agent},
-            timeout=6.0,
+            timeout=8.0,
         )
         if resp.status_code != 200:
             return {"available": False, "reason": f"http_{resp.status_code}"}
         data = resp.json()
         addr = data.get("address") or {}
-        locality = (
-            addr.get("suburb")
-            or addr.get("neighbourhood")
+        # Prefer fine-grained street / residential / neighbourhood before coarse suburb
+        fine = (
+            addr.get("neighbourhood")
+            or addr.get("residential")
             or addr.get("road")
+            or addr.get("quarter")
+            or addr.get("suburb")
             or addr.get("town")
             or addr.get("village")
         )
         city = addr.get("city") or addr.get("town") or addr.get("state_district") or addr.get("county")
         state = addr.get("state")
-        label_parts = [p for p in (locality, city) if p]
+        label_parts = [p for p in (fine, city) if p]
         label = ", ".join(dict.fromkeys(label_parts)) or data.get("display_name", "").split(",")[0] or "Selected location"
         result = {
             "available": True,
             "label": label,
-            "locality": locality,
+            "locality": fine,
             "city": city,
             "state": state,
             "country": addr.get("country"),
@@ -212,7 +221,7 @@ def reverse_geocode(lat: float, lng: float) -> dict[str, Any]:
             "latitude": lat,
             "longitude": lng,
         }
-        cache_set(key, result, 3600)
+        cache_set(key, result, 600)
         return result
     except httpx.TimeoutException:
         return {"available": False, "reason": "timeout"}

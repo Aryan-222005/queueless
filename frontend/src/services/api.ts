@@ -58,6 +58,7 @@ export async function api<T = any>(path: string, opts: FetchOpts = {}): Promise<
   const res = await fetch(`/api/v1${path}`, {
     method,
     credentials: "include",
+    cache: path.startsWith("/places/") || path.startsWith("/routing/") ? "no-store" : "default",
     headers: reqHeaders,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });

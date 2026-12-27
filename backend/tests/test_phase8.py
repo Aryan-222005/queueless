@@ -70,9 +70,39 @@ def test_reverse_geocode_timeout_degrades_gracefully(monkeypatch):
         raise httpx.TimeoutException("timed out")
 
     monkeypatch.setattr(httpx, "get", fake_get)
-    res = reverse_geocode(27.4911, 77.6711)
+    res = reverse_geocode(27.4911, 77.6711, fresh=True)
     assert res["available"] is False
     assert res["reason"] == "timeout"
+
+
+def test_reverse_geocode_uses_zoom_18_and_fine_locality(monkeypatch):
+    seen_params: list[dict] = []
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "display_name": "Kamla Nagar, Civil Lines, Agra, Uttar Pradesh, India",
+                "address": {
+                    "neighbourhood": "Kamla Nagar",
+                    "suburb": "Civil Lines",
+                    "city": "Agra",
+                    "state": "Uttar Pradesh",
+                },
+            }
+
+    def fake_get(url, **kwargs):
+        seen_params.append(kwargs.get("params") or {})
+        return FakeResp()
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    res = reverse_geocode(27.215678, 78.021234, fresh=True)
+    assert res["available"] is True
+    assert seen_params[0]["zoom"] == 18
+    assert res["label"] == "Kamla Nagar, Agra"
+    assert res["latitude"] == 27.215678
+    assert res["longitude"] == 78.021234
 
 
 def test_osrm_uses_distinct_endpoints_per_profile(monkeypatch):

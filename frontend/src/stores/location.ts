@@ -1,38 +1,83 @@
 import { create } from "zustand";
 
+export type LocationSource = "detected" | "manual" | "saved";
+
 export interface SelectedLocation {
   lat: number;
   lng: number;
   label: string;
   city?: string | null;
   accuracyM?: number | null;
-  source: "gps" | "manual" | "preset";
+  source: LocationSource;
+  confirmedAt: string;
 }
 
-export const LOCATION_PRESETS: SelectedLocation[] = [
-  { lat: 27.1767, lng: 78.0081, label: "Agra, Uttar Pradesh", city: "Agra", source: "preset" },
-  { lat: 27.4924, lng: 77.6737, label: "Mathura, Uttar Pradesh", city: "Mathura", source: "preset" },
-  { lat: 12.9716, lng: 77.5946, label: "Bengaluru, Karnataka", city: "Bengaluru", source: "preset" },
-];
+const STORAGE_KEY = "queueless_saved_location_v2";
+
+function loadSavedLocation(): SelectedLocation | null {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.lat !== "number" || typeof parsed?.lng !== "number" || typeof parsed?.label !== "string") {
+      return null;
+    }
+    return {
+      lat: parsed.lat,
+      lng: parsed.lng,
+      label: parsed.label,
+      city: parsed.city ?? null,
+      accuracyM: parsed.accuracyM ?? null,
+      source: "saved",
+      confirmedAt: parsed.confirmedAt || new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
 
 interface LocationState {
-  /** Session-only location (never persisted as continuous history). */
-  location: SelectedLocation;
+  /** Never silently defaults to a city centre. Null until user detects, selects, or explicitly saves a location. */
+  location: SelectedLocation | null;
+  /** Incremented whenever the user refreshes or confirms location to bust query caches. */
+  revision: number;
   demoMode: boolean;
   travelMode: "driving" | "walking" | "cycling";
   pickerOpen: boolean;
-  setLocation: (loc: SelectedLocation) => void;
+  confirmLocation: (loc: Omit<SelectedLocation, "confirmedAt">, persist?: boolean) => void;
+  clearLocation: () => void;
   setDemoMode: (on: boolean) => void;
   setTravelMode: (mode: "driving" | "walking" | "cycling") => void;
   setPickerOpen: (open: boolean) => void;
 }
 
 export const useLocationStore = create<LocationState>((set) => ({
-  location: LOCATION_PRESETS[0], // Defaults to Agra for initial discovery; user can detect GPS or change anytime
+  location: typeof window !== "undefined" ? loadSavedLocation() : null,
+  revision: 0,
   demoMode: false,
   travelMode: "driving",
   pickerOpen: false,
-  setLocation: (location) => set({ location }),
+  confirmLocation: (loc, persist = false) => {
+    const confirmed: SelectedLocation = { ...loc, confirmedAt: new Date().toISOString() };
+    try {
+      if (persist) {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(confirmed));
+      } else {
+        window.localStorage.removeItem(STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    set((s) => ({ location: confirmed, revision: s.revision + 1 }));
+  },
+  clearLocation: () => {
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    set((s) => ({ location: null, revision: s.revision + 1 }));
+  },
   setDemoMode: (demoMode) => set({ demoMode }),
   setTravelMode: (travelMode) => set({ travelMode }),
   setPickerOpen: (pickerOpen) => set({ pickerOpen }),

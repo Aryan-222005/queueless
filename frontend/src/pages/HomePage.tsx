@@ -49,14 +49,14 @@ const CATEGORIES = [
 
 export function HomePage() {
   const { user, pendingQueueId, setPendingQueueId } = useAuthStore();
-  const { location, demoMode, travelMode, setDemoMode, setTravelMode, setPickerOpen } = useLocationStore();
+  const { location, revision, demoMode, travelMode, setDemoMode, setTravelMode, setPickerOpen } = useLocationStore();
   const navigate = useNavigate();
   const qc = useQueryClient();
 
   const [category, setCategory] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [sort, setSort] = useState<"distance" | "wait" | "name">("distance");
+  const [sort, setSort] = useState<"distance" | "wait" | "name">(location ? "distance" : "name");
   const [viewMode, setViewMode] = useState<"list" | "map">("list");
   const [selectedQueueId, setSelectedQueueId] = useState<string | null>(pendingQueueId);
   const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null);
@@ -64,6 +64,13 @@ export function HomePage() {
   const [routePreviews, setRoutePreviews] = useState<Record<string, RouteEstimate>>({});
   const [routeLoadingKey, setRouteLoadingKey] = useState<string | null>(null);
   const idemKeyRef = useRef<string | null>(null);
+
+  // Clear cached route previews whenever confirmed coordinates or travel mode change
+  useEffect(() => {
+    setRoutePreviews({});
+    if (location && sort === "name") setSort("distance");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location?.lat, location?.lng, revision, travelMode]);
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebouncedQuery(searchInput.trim()), 250);
@@ -93,19 +100,22 @@ export function HomePage() {
     const p = new URLSearchParams();
     if (category) p.set("type", category);
     if (debouncedQuery) p.set("q", debouncedQuery);
-    p.set("sort", sort);
-    p.set("lat", String(location.lat));
-    p.set("lng", String(location.lng));
+    p.set("sort", location ? sort : sort === "distance" ? "name" : sort);
+    if (location) {
+      p.set("lat", String(location.lat));
+      p.set("lng", String(location.lng));
+    }
     if (demoMode) p.set("include_demo", "true");
     return p.toString();
-  }, [category, debouncedQuery, sort, location.lat, location.lng, demoMode]);
+  }, [category, debouncedQuery, sort, location, demoMode]);
 
   const { data: orgsData, isLoading: orgsLoading, error: orgsError } = useQuery({
-    queryKey: ["organizations", orgParams],
+    queryKey: ["organizations", orgParams, revision],
     queryFn: () => api<{ items: OrganizationItem[] }>(`/organizations?${orgParams}`),
   });
 
   const placesParams = useMemo(() => {
+    if (!location) return null;
     const p = new URLSearchParams({
       lat: String(location.lat),
       lng: String(location.lng),
@@ -113,14 +123,16 @@ export function HomePage() {
     });
     if (category) p.set("type", category);
     if (debouncedQuery) p.set("q", debouncedQuery);
+    if (revision > 0) p.set("fresh", "true");
     return p.toString();
-  }, [location.lat, location.lng, category, debouncedQuery]);
+  }, [location, category, debouncedQuery, revision]);
 
   const { data: placesData, isLoading: placesLoading } = useQuery({
-    queryKey: ["nearby-places", placesParams],
+    queryKey: ["nearby-places", placesParams, revision],
     queryFn: () =>
       api<{ available: boolean; reason?: string; items: DiscoveryPlace[] }>(`/places/nearby?${placesParams}`),
-    staleTime: 5 * 60_000,
+    enabled: Boolean(placesParams),
+    staleTime: 2 * 60_000,
   });
 
   const favSet = useMemo(() => new Set((shortcuts?.favourites || []).map((f) => f.service_id)), [shortcuts]);
@@ -176,6 +188,7 @@ export function HomePage() {
   };
 
   const loadRoutePreview = async (key: string, destLat: number, destLng: number, mode = travelMode) => {
+    if (!location) return;
     setRouteLoadingKey(key);
     try {
       const res = await api<RouteEstimate>("/routing/preview", {
@@ -251,10 +264,14 @@ export function HomePage() {
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <h1 className="text-xl sm:text-2xl font-bold text-navy-900">
-              Nearby services around {location.label}
+              {location ? `Nearby services around ${location.label}` : "Find a service"}
             </h1>
             <p className="text-sm text-slate-600">
-              Book live tokens at verified partners, or view directions and details for real OpenStreetMap establishments.
+              {location
+                ? `Using your ${location.source} location (${location.lat.toFixed(4)}, ${location.lng.toFixed(4)})${
+                    location.accuracyM != null ? ` · ±${location.accuracyM}m` : ""
+                  }.`
+                : "Set your location to discover nearby real establishments and road travel times, or book directly below."}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -298,9 +315,9 @@ export function HomePage() {
             <button
               type="button"
               onClick={() => setPickerOpen(true)}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-slate-50"
+              className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100"
             >
-              <MapPin className="h-3.5 w-3.5" /> Change location
+              <MapPin className="h-3.5 w-3.5" /> {location ? "Change / refresh location" : "Set my location"}
             </button>
           </div>
         </div>
@@ -392,14 +409,28 @@ export function HomePage() {
 
       {/* MAP VIEW */}
       {viewMode === "map" && (
-        <Suspense fallback={<div className="h-[420px] rounded-xl bg-slate-100 animate-pulse" />}>
-          <DiscoveryMap
-            userLocation={location}
-            organizations={organizations}
-            places={places}
-            routeGeometry={activeRouteGeometry}
-          />
-        </Suspense>
+        location ? (
+          <Suspense fallback={<div className="h-[420px] rounded-xl bg-slate-100 animate-pulse" />}>
+            <DiscoveryMap
+              userLocation={location}
+              organizations={organizations}
+              places={places}
+              routeGeometry={activeRouteGeometry}
+            />
+          </Suspense>
+        ) : (
+          <div className="rounded-xl border border-slate-200 bg-white p-8 text-center space-y-3">
+            <MapPin className="mx-auto h-6 w-6 text-teal-700" />
+            <p className="text-sm font-medium text-navy-900">Set your location to view nearby establishments on the map</p>
+            <button
+              type="button"
+              onClick={() => setPickerOpen(true)}
+              className="rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-600"
+            >
+              Detect or pick my location
+            </button>
+          </div>
+        )
       )}
 
       {/* LIST VIEW */}
@@ -657,35 +688,55 @@ export function HomePage() {
             <div className="flex flex-wrap items-end justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-navy-900">
-                  Real establishments near {location.label} (OpenStreetMap)
+                  {location
+                    ? `Real establishments near ${location.label} (OpenStreetMap)`
+                    : "Nearby real-world establishments (OpenStreetMap)"}
                 </h2>
                 <p className="text-xs text-slate-500">
                   Discovery-only listings from OpenStreetMap. Live queue booking is not enabled until the venue joins QueueLess.
                 </p>
               </div>
-              <div className="inline-flex items-center gap-1 text-xs">
-                <span className="text-slate-500 mr-1">Route mode:</span>
-                {(["driving", "walking", "cycling"] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => {
-                      setTravelMode(m);
-                      setRoutePreviews({});
-                    }}
-                    className={`rounded-md border px-2 py-1 capitalize font-medium ${
-                      travelMode === m
-                        ? "border-navy-900 bg-navy-900 text-white"
-                        : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-                    }`}
-                  >
-                    {m}
-                  </button>
-                ))}
-              </div>
+              {location && (
+                <div className="inline-flex items-center gap-1 text-xs">
+                  <span className="text-slate-500 mr-1">Route mode:</span>
+                  {(["driving", "walking", "cycling"] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => {
+                        setTravelMode(m);
+                        setRoutePreviews({});
+                      }}
+                      className={`rounded-md border px-2 py-1 capitalize font-medium ${
+                        travelMode === m
+                          ? "border-navy-900 bg-navy-900 text-white"
+                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
-            {placesLoading ? (
+            {!location ? (
+              <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-5 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <p className="text-sm font-semibold text-navy-900">Your location is not set yet</p>
+                  <p className="text-xs text-slate-600">
+                    Detect your current GPS position (with draggable accuracy pin) or search your locality to load real nearby hospitals, banks, offices, and road ETAs.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPickerOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2 text-xs font-medium text-white hover:bg-teal-600"
+                >
+                  <MapPin className="h-3.5 w-3.5" /> Set &amp; confirm location
+                </button>
+              </div>
+            ) : placesLoading ? (
               <div className="space-y-2.5">
                 {[1, 2, 3].map((n) => (
                   <div key={n} className="h-20 animate-pulse rounded-xl border border-slate-200 bg-white" />

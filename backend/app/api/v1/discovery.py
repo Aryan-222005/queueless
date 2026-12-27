@@ -256,15 +256,21 @@ def nearby_places(
     radius_m: int = Query(5000, ge=500, le=15000),
     type: str | None = Query(None),
     q: str | None = Query(None, max_length=80),
+    fresh: bool = Query(False),
 ):
     rate_limit("places", client_ip(request), 30, 60)
-    return discover_nearby_places(lat, lng, radius_m=radius_m, category=type, q=q)
+    return discover_nearby_places(lat, lng, radius_m=radius_m, category=type, q=q, fresh=fresh)
 
 
 @router.get("/places/reverse")
-def reverse_place(request: Request, lat: float = Query(..., ge=-90, le=90), lng: float = Query(..., ge=-180, le=180)):
+def reverse_place(
+    request: Request,
+    lat: float = Query(..., ge=-90, le=90),
+    lng: float = Query(..., ge=-180, le=180),
+    fresh: bool = Query(False),
+):
     rate_limit("geocode", client_ip(request), 30, 60)
-    return reverse_geocode(lat, lng)
+    return reverse_geocode(lat, lng, fresh=fresh)
 
 
 @router.get("/places/geocode")

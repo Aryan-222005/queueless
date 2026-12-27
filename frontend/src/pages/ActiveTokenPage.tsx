@@ -29,7 +29,7 @@ export function ActiveTokenPage() {
 
   // Arrival assistant state (never calls routing on queue events — only on origin/profile/manual refresh)
   const [origin, setOrigin] = useState<{ lat: number; lng: number } | null>(() =>
-    globalLoc.source !== "preset" ? { lat: globalLoc.lat, lng: globalLoc.lng } : null
+    globalLoc ? { lat: globalLoc.lat, lng: globalLoc.lng } : null
   );
   const [profile, setProfile] = useState<"driving" | "walking" | "cycling">("driving");
   const [routeData, setRouteData] = useState<RouteEstimate | null>(null);
@@ -173,7 +173,7 @@ export function ActiveTokenPage() {
       () => {
         setLocNotice("Location permission declined. Click anywhere on the map to pick a starting point, or enter travel minutes manually.");
       },
-      { enableHighAccuracy: false, timeout: 8000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20_000 }
     );
   };
 
