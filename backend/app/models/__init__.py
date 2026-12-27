@@ -87,6 +87,9 @@ class Organization(Base):
     contact_phone: Mapped[str | None] = mapped_column(String(32))
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
     is_demo: Mapped[bool] = mapped_column(default=False)
+    verification_status: Mapped[str] = mapped_column(String(16), default="VERIFIED", server_default="VERIFIED")
+    submitted_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    website: Mapped[str | None] = mapped_column(String(300))
     late_policy: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(
@@ -95,6 +98,7 @@ class Organization(Base):
     departments: Mapped[list["Department"]] = relationship(back_populates="organization", order_by="Department.name")
     __table_args__ = (
         CheckConstraint("status IN ('ACTIVE','INACTIVE')", name="ck_org_status"),
+        CheckConstraint("verification_status IN ('VERIFIED','PENDING','REJECTED')", name="ck_org_verification"),
         CheckConstraint("latitude IS NULL OR (latitude BETWEEN -90 AND 90)", name="ck_org_lat"),
         CheckConstraint("longitude IS NULL OR (longitude BETWEEN -180 AND 180)", name="ck_org_lng"),
     )

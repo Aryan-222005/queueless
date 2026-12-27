@@ -43,7 +43,7 @@ def test_register_refresh_rotation_and_logout(client):
 
 
 def test_discovery_and_org_isolation(client):
-    orgs = client.get("/api/v1/organizations", params={"lat": 12.975, "lng": 77.606, "sort": "distance"}).json()["items"]
+    orgs = client.get("/api/v1/organizations", params={"lat": 12.975, "lng": 77.606, "sort": "distance", "include_demo": "true"}).json()["items"]
     assert len(orgs) >= 4
     assert orgs[0]["straight_line_distance_m"] is not None
 
@@ -73,7 +73,7 @@ def test_full_token_lifecycle_routing_and_redis_recovery(client):
     staff_hdr = _auth(client, "staff.bank@demo.queueless.dev")
 
     # Find bank KYC queue
-    orgs = client.get("/api/v1/organizations", params={"type": "BANK"}).json()["items"]
+    orgs = client.get("/api/v1/organizations", params={"type": "BANK", "include_demo": "true"}).json()["items"]
     kyc_svc = next(s for s in orgs[0]["services"] if s["code"] == "KYC")
     queue_id = kyc_svc["queue_id"]
 
@@ -124,7 +124,7 @@ def test_full_token_lifecycle_routing_and_redis_recovery(client):
 def test_websocket_auth_and_subscribe(client):
     cust_hdr = _auth(client, "customer@demo.queueless.dev")
     token = cust_hdr["Authorization"].split()[1]
-    orgs = client.get("/api/v1/organizations").json()["items"]
+    orgs = client.get("/api/v1/organizations", params={"include_demo": "true"}).json()["items"]
     qid = orgs[0]["services"][0]["queue_id"]
 
     # Valid auth + subscribe

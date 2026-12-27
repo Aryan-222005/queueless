@@ -93,8 +93,8 @@ def join_queue(db: Session, user: User, queue_id: uuid.UUID, idempotency_key: st
             if existing:
                 return existing
     _, org = _queue_context(db, queue_id)
-    if org.status != "ACTIVE":
-        raise Conflict("This organization is not accepting bookings.", code="org_inactive")
+    if org.status != "ACTIVE" or org.verification_status != "VERIFIED":
+        raise Conflict("This organization is not yet verified to accept live bookings.", code="org_inactive")
     if queue.status != "OPEN":
         raise Conflict(f"This queue is {queue.status.lower()} and not accepting new tokens.", code="queue_unavailable")
 

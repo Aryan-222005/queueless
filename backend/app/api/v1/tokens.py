@@ -72,7 +72,9 @@ def token_view(db, token: Token) -> dict:
         "service": {"id": str(service.id), "name": service.name, "config": service.service_configuration or {}},
         "department": {"name": dept.name, "location_note": dept.location_note},
         "organization": {"id": str(org.id), "name": org.name, "type": org.organization_type, "address": org.physical_address,
-                         "timezone": org.timezone, "contact_phone": org.contact_phone, "late_policy": org.late_policy or {}},
+                         "timezone": org.timezone, "is_demo": org.is_demo,
+                         "venue_tier": "DEMO" if org.is_demo else "PARTICIPATING",
+                         "contact_phone": None if org.is_demo else org.contact_phone, "late_policy": org.late_policy or {}},
         "destination": {"latitude": lat, "longitude": lng} if lat is not None else None,
         "server_time": datetime.now(UTC),
     }

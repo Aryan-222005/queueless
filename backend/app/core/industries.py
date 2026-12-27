@@ -28,6 +28,12 @@ INDUSTRIES: dict[str, dict] = {
         "service_fields": ["documents_hint"], "notice": "Carry original documents for verification.",
         "priority_categories": ["Senior citizen", "Person with disability"],
     },
+    "OFFICE": {
+        "label": "Offices & service centres", "short": "Offices", "icon": "briefcase",
+        "customer": "visitor", "provider": "representative", "department": "desk", "counter": "counter",
+        "service_fields": ["documents_hint"], "notice": None,
+        "priority_categories": ["Appointment holder", "Person with disability"],
+    },
     "OTHER": {
         "label": "Other services", "short": "Other", "icon": "store",
         "customer": "visitor", "provider": "agent", "department": "department", "counter": "desk",
