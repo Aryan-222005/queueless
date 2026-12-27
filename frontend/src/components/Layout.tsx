@@ -3,6 +3,7 @@ import { Link, NavLink, Outlet, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bell, Briefcase, Clock, Compass, Heart, LogOut, ShieldCheck, User, WifiOff } from "lucide-react";
 import { BrandMark } from "./Brand";
+import { LocationPickerModal, LocationPill } from "./LocationSelector";
 import { useAuthStore } from "../stores/auth";
 import { api } from "../services/api";
 
@@ -52,11 +53,12 @@ export function AppLayout() {
   return (
     <div className="min-h-screen flex flex-col bg-canvas">
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4">
-          <div className="flex items-center gap-6">
-            <Link to={user ? "/app" : "/"} aria-label="QueueLess Home">
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 px-4">
+          <div className="flex items-center gap-3 md:gap-5 min-w-0">
+            <Link to={user ? "/app" : "/"} aria-label="QueueLess Home" className="shrink-0">
               <BrandMark />
             </Link>
+            <LocationPill />
             {user && (
               <nav className="hidden md:flex items-center gap-1" aria-label="Main navigation">
                 <NavLink to="/app" end className={navCls}>
@@ -175,6 +177,7 @@ export function AppLayout() {
           </div>
         </nav>
       )}
+      <LocationPickerModal />
     </div>
   );
 }

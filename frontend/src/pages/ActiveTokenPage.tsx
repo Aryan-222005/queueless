@@ -16,7 +16,8 @@ import { api, ApiError } from "../services/api";
 import { useQueueSocket } from "../services/ws";
 import { ArrivalStatusBanner, TokenStatusBadge } from "../components/StatusBadge";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { calculateArrival, formatClock, formatDistance } from "../features/arrival/arrival";
+import { calculateArrival, formatClock, formatDistance, formatDuration } from "../features/arrival/arrival";
+import { useLocationStore } from "../stores/location";
 import type { MetaResponse, RouteEstimate, TokenView } from "../types/api";
 
 const RouteMap = lazy(() => import("../features/arrival/RouteMap"));
@@ -24,9 +25,12 @@ const RouteMap = lazy(() => import("../features/arrival/RouteMap"));
 export function ActiveTokenPage() {
   const { tokenId } = useParams<{ tokenId: string }>();
   const qc = useQueryClient();
+  const globalLoc = useLocationStore((s) => s.location);
 
   // Arrival assistant state (never calls routing on queue events — only on origin/profile/manual refresh)
-  const [origin, setOrigin] = useState<{ lat: number; lng: number } | null>(null);
+  const [origin, setOrigin] = useState<{ lat: number; lng: number } | null>(() =>
+    globalLoc.source !== "preset" ? { lat: globalLoc.lat, lng: globalLoc.lng } : null
+  );
   const [profile, setProfile] = useState<"driving" | "walking" | "cycling">("driving");
   const [routeData, setRouteData] = useState<RouteEstimate | null>(null);
   const [routeLoading, setRouteLoading] = useState(false);
@@ -299,13 +303,13 @@ export function ActiveTokenPage() {
               <div className="rounded-lg bg-slate-50 p-3">
                 <p className="text-xs text-slate-500">Est. queue wait</p>
                 <p className="mt-0.5 text-xl font-bold text-navy-900">
-                  {token.estimated_wait_minutes != null ? `${token.estimated_wait_minutes} min` : "—"}
+                  {token.estimated_wait_minutes != null ? formatDuration(token.estimated_wait_minutes) : "—"}
                 </p>
               </div>
               <div className="rounded-lg bg-slate-50 p-3">
                 <p className="text-xs text-slate-500">Est. travel</p>
                 <p className="mt-0.5 text-xl font-bold text-navy-900">
-                  {effectiveTravelMin != null ? `${effectiveTravelMin} min` : "—"}
+                  {effectiveTravelMin != null ? formatDuration(effectiveTravelMin) : "—"}
                 </p>
               </div>
               <div className="rounded-lg bg-slate-50 p-3">
@@ -450,7 +454,7 @@ export function ActiveTokenPage() {
                   Distance: <strong>{formatDistance(routeData.distance_m)}</strong>
                 </span>
                 <span>
-                  Est. duration: <strong>{Math.round((routeData.duration_s || 0) / 60)} min</strong> ({routeData.profile})
+                  Est. duration: <strong>{formatDuration((routeData.duration_s || 0) / 60)}</strong> ({routeData.profile})
                 </span>
                 {routeData.is_simulated && (
                   <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-900">

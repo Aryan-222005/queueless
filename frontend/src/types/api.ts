@@ -65,11 +65,15 @@ export interface ServiceItem {
   open_now: boolean;
 }
 
+export type VenueTier = "PARTICIPATING" | "DISCOVERY_ONLY" | "DEMO";
+
 export interface OrganizationItem {
   id: string;
   name: string;
   slug: string;
   type: string;
+  venue_tier?: VenueTier;
+  verification_status?: string;
   description: string | null;
   address: string;
   locality: string | null;
@@ -78,9 +82,27 @@ export interface OrganizationItem {
   timezone: string;
   is_demo: boolean;
   contact_phone: string | null;
+  website?: string | null;
   services: ServiceItem[];
   straight_line_distance_m: number | null;
   open_now: boolean;
+}
+
+export interface DiscoveryPlace {
+  osm_id: string;
+  venue_tier: "DISCOVERY_ONLY";
+  source: "openstreetmap";
+  name: string;
+  type: string;
+  address: string | null;
+  locality: string | null;
+  latitude: number;
+  longitude: number;
+  straight_line_distance_m: number;
+  opening_hours: string | null;
+  website: string | null;
+  phone: string | null;
+  operator: string | null;
 }
 
 export interface TokenView {
@@ -125,6 +147,8 @@ export interface TokenView {
     type: string;
     address: string;
     timezone: string;
+    is_demo?: boolean;
+    venue_tier?: VenueTier;
     contact_phone: string | null;
     late_policy: { allow_extension_requests?: boolean; max_extension_minutes?: number };
   };

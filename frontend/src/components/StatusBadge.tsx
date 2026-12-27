@@ -24,11 +24,11 @@ export function TokenStatusBadge({ status }: { status: string }) {
 }
 
 const ARRIVAL_STYLES: Record<ArrivalStatus, { label: string; cls: string; Icon: typeof CheckCircle2 }> = {
-  ON_TRACK: { label: "On schedule", cls: "bg-emerald-50 text-emerald-900 border-emerald-200", Icon: CheckCircle2 },
+  ON_TRACK: { label: "Safe to wait", cls: "bg-emerald-50 text-emerald-900 border-emerald-200", Icon: CheckCircle2 },
   LEAVE_NOW: { label: "Leave now", cls: "bg-amber-50 text-amber-900 border-amber-300", Icon: Clock },
-  AT_RISK: { label: "At risk of late check-in", cls: "bg-orange-50 text-orange-900 border-orange-300", Icon: AlertTriangle },
-  LIKELY_LATE: { label: "Likely to miss turn", cls: "bg-red-50 text-red-900 border-red-300", Icon: AlertTriangle },
-  ESTIMATE_UNAVAILABLE: { label: "Estimate unavailable", cls: "bg-slate-100 text-slate-700 border-slate-200", Icon: Info },
+  AT_RISK: { label: "Likely late", cls: "bg-orange-50 text-orange-900 border-orange-300", Icon: AlertTriangle },
+  LIKELY_LATE: { label: "Unlikely to reach before the turn", cls: "bg-red-50 text-red-900 border-red-300", Icon: AlertTriangle },
+  ESTIMATE_UNAVAILABLE: { label: "Travel estimate unavailable", cls: "bg-slate-100 text-slate-700 border-slate-200", Icon: Info },
 };
 
 export function ArrivalStatusBanner({ status, message }: { status: ArrivalStatus; message: string }) {
