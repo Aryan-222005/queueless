@@ -153,6 +153,7 @@ export type ArrivalPlanStatus =
   | "SAFE_TO_WAIT"
   | "PREPARE_TO_LEAVE"
   | "LEAVE_NOW"
+  | "YOUR_TURN_APPROACHING"
   | "POTENTIALLY_LATE"
   | "ROUTING_UNAVAILABLE"
   | "QUEUE_UNAVAILABLE";
@@ -177,13 +178,14 @@ export const PLAN_STATUS_LABELS: Record<ArrivalPlanStatus, string> = {
   SAFE_TO_WAIT: "Safe to wait",
   PREPARE_TO_LEAVE: "Prepare to leave",
   LEAVE_NOW: "Leave now",
+  YOUR_TURN_APPROACHING: "Your turn is approaching",
   POTENTIALLY_LATE: "Potentially late",
   ROUTING_UNAVAILABLE: "Routing unavailable",
   QUEUE_UNAVAILABLE: "Queue estimate unavailable",
 };
 
 /**
- * Phase 8.2 Smart Arrival Assistant calculation:
+ * Smart Arrival Assistant calculation:
  *   Adjusted travel = baseTravel + travelSafetyBuffer
  *   Reporting deadline = expectedServiceAt - checkInBuffer
  *   Recommended departure = reportingDeadline - adjustedTravel
@@ -194,7 +196,8 @@ export function calculateArrivalPlan(
   queueMinutes: number | null,
   baseTravelMinutes: number | null,
   checkInBufferMinutes = 5,
-  safetyBufferMinutes = 5
+  safetyBufferMinutes = 5,
+  peopleAhead?: number | null
 ): ArrivalPlan {
   const safety = Math.max(safetyBufferMinutes, 0);
   const checkin = Math.max(checkInBufferMinutes, 0);
@@ -223,6 +226,23 @@ export function calculateArrivalPlan(
   const reportBy = new Date(expectedServiceAt.getTime() - ms(checkin));
 
   if (baseTravelMinutes === null || baseTravelMinutes < 0) {
+    if (peopleAhead != null && peopleAhead <= 2) {
+      return {
+        status: "YOUR_TURN_APPROACHING",
+        label: PLAN_STATUS_LABELS.YOUR_TURN_APPROACHING,
+        queueWaitMinutes: queueMinutes,
+        baseTravelMinutes: null,
+        safetyBufferMinutes: safety,
+        adjustedTravelMinutes: null,
+        checkInBufferMinutes: checkin,
+        expectedServiceAt,
+        reportBy,
+        leaveBy: null,
+        timeUntilDepartureMinutes: null,
+        potentialLatenessMinutes: null,
+        message: `Only ${peopleAhead} ahead of you. Head to the waiting area and be ready for check-in.`,
+      };
+    }
     return {
       status: "ROUTING_UNAVAILABLE",
       label: PLAN_STATUS_LABELS.ROUTING_UNAVAILABLE,
@@ -252,6 +272,9 @@ export function calculateArrivalPlan(
     status = "POTENTIALLY_LATE";
     potentialLatenessMinutes = Math.abs(remaining);
     message = `You may arrive about ${formatDuration(potentialLatenessMinutes)} after your recommended reporting deadline (buffered estimate; does not include live traffic).`;
+  } else if (peopleAhead != null && peopleAhead <= 2) {
+    status = "YOUR_TURN_APPROACHING";
+    message = `Only ${peopleAhead} ahead of you. Stay nearby and be ready for check-in.`;
   } else if (remaining < 2) {
     status = "LEAVE_NOW";
     message = "Leave now to preserve your check-in and travel safety buffers.";

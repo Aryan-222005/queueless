@@ -49,6 +49,7 @@ const PLAN_STYLES: Record<ArrivalPlanStatus, { label: string; cls: string; Icon:
   SAFE_TO_WAIT: { label: "Safe to wait", cls: "bg-emerald-50 text-emerald-900 border-emerald-200", Icon: CheckCircle2 },
   PREPARE_TO_LEAVE: { label: "Prepare to leave", cls: "bg-sky-50 text-sky-900 border-sky-200", Icon: Clock },
   LEAVE_NOW: { label: "Leave now", cls: "bg-amber-50 text-amber-900 border-amber-300", Icon: Clock },
+  YOUR_TURN_APPROACHING: { label: "Your turn is approaching", cls: "bg-teal-50 text-teal-900 border-teal-300", Icon: Clock },
   POTENTIALLY_LATE: { label: "Potentially late", cls: "bg-red-50 text-red-900 border-red-300", Icon: AlertTriangle },
   ROUTING_UNAVAILABLE: { label: "Routing unavailable", cls: "bg-slate-100 text-slate-700 border-slate-200", Icon: Info },
   QUEUE_UNAVAILABLE: { label: "Queue estimate unavailable", cls: "bg-slate-100 text-slate-700 border-slate-200", Icon: PauseCircle },

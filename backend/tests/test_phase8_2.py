@@ -148,3 +148,29 @@ class TestArrivalPlanWithSafetyBuffer:
         # Missing queue wait -> QUEUE_UNAVAILABLE
         p6 = calculate_arrival_plan(self.NOW, None, 15)
         assert p6.status == "QUEUE_UNAVAILABLE"
+
+        # Few people ahead & not late -> YOUR_TURN_APPROACHING
+        p7 = calculate_arrival_plan(self.NOW, 40, 15, check_in_buffer_minutes=5, safety_buffer_minutes=5, people_ahead=1)
+        assert p7.status == "YOUR_TURN_APPROACHING"
+
+
+class TestMVPCompletion:
+    def test_medical_shop_mistagged_as_hospital_is_pharmacy(self):
+        cat, sub = classify_osm_tags({"amenity": "hospital", "name": "Shree Ganesh Medical Shop"}, "Shree Ganesh Medical Shop")
+        assert cat == "HEALTHCARE"
+        assert sub == "Pharmacies"
+
+    def test_expiring_hmac_checkin_code_verifies_and_rejects_tampering(self):
+        import uuid
+
+        from app.core.security import create_checkin_code, verify_checkin_code
+
+        tok_id = uuid.UUID("11111111-2222-3333-4444-555555555555")
+        other_id = uuid.UUID("00000000-0000-0000-0000-000000000000")
+        code, _exp = create_checkin_code(tok_id, ttl_seconds=120)
+        assert verify_checkin_code(code, tok_id) is True
+        assert verify_checkin_code(code, other_id) is False
+        assert verify_checkin_code(code + "x", tok_id) is False
+        expired, _exp2 = create_checkin_code(tok_id, ttl_seconds=-10)
+        assert verify_checkin_code(expired, tok_id) is False
+

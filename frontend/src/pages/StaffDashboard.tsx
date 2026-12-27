@@ -10,6 +10,7 @@ export function StaffDashboard() {
   const [selectedCounterId, setSelectedCounterId] = useState<string>("");
   const [selectedQueueId, setSelectedQueueId] = useState<string>("");
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [checkinCodeInput, setCheckinCodeInput] = useState<string>("");
 
   const { data: wsData, isLoading, error } = useQuery({
     queryKey: ["staff-workspace"],
@@ -167,14 +168,43 @@ export function StaffDashboard() {
                 {/* State-driven primary & secondary controls */}
                 <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100">
                   {cur.status === "CALLED" && cur.requires_check_in && (
-                    <button
-                      type="button"
-                      disabled={runAction.isPending}
-                      onClick={() => runAction.mutate({ path: `/staff/tokens/${cur.id}/check-in` })}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-teal-600 disabled:opacity-50"
-                    >
-                      <UserCheck className="h-4 w-4" /> Confirm Check-in
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={runAction.isPending}
+                        onClick={() => runAction.mutate({ path: `/staff/tokens/${cur.id}/check-in` })}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-teal-600 disabled:opacity-50"
+                      >
+                        <UserCheck className="h-4 w-4" /> Confirm Check-in
+                      </button>
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (!checkinCodeInput.trim()) return;
+                          runAction.mutate({
+                            path: `/staff/tokens/${cur.id}/verify-checkin-code`,
+                            body: { code: checkinCodeInput.trim() },
+                          });
+                          setCheckinCodeInput("");
+                        }}
+                        className="inline-flex items-center gap-1.5"
+                      >
+                        <input
+                          value={checkinCodeInput}
+                          onChange={(e) => setCheckinCodeInput(e.target.value)}
+                          placeholder="Or paste QR check-in code"
+                          aria-label="Verify customer check-in code"
+                          className="w-44 rounded-lg border border-slate-300 px-2.5 py-2 text-xs font-mono"
+                        />
+                        <button
+                          type="submit"
+                          disabled={runAction.isPending || !checkinCodeInput.trim()}
+                          className="rounded-lg border border-teal-700 px-3 py-2 text-xs font-medium text-teal-800 hover:bg-teal-50 disabled:opacity-40"
+                        >
+                          Verify Code
+                        </button>
+                      </form>
+                    </>
                   )}
                   {(cur.status === "CHECKED_IN" || (cur.status === "CALLED" && !cur.requires_check_in)) && (
                     <button

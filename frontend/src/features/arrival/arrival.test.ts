@@ -67,6 +67,7 @@ describe("calculateArrival (matches backend spec §21 + Phase 8)", () => {
     expect(late.potentialLatenessMinutes).toBe(5);
     expect(calculateArrivalPlan(now, 20, null, 5, 5).status).toBe("ROUTING_UNAVAILABLE");
     expect(calculateArrivalPlan(now, null, 15, 5, 5).status).toBe("QUEUE_UNAVAILABLE");
+    expect(calculateArrivalPlan(now, 40, 15, 5, 5, 1).status).toBe("YOUR_TURN_APPROACHING");
   });
 
   it("builds profile-specific OpenStreetMap directions URLs", () => {

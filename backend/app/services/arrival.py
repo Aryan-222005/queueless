@@ -116,6 +116,7 @@ PLAN_STATUS_LABELS: dict[str, str] = {
     "SAFE_TO_WAIT": "Safe to wait",
     "PREPARE_TO_LEAVE": "Prepare to leave",
     "LEAVE_NOW": "Leave now",
+    "YOUR_TURN_APPROACHING": "Your turn is approaching",
     "POTENTIALLY_LATE": "Potentially late",
     "ROUTING_UNAVAILABLE": "Routing unavailable",
     "QUEUE_UNAVAILABLE": "Queue estimate unavailable",
@@ -146,8 +147,9 @@ def calculate_arrival_plan(
     *,
     check_in_buffer_minutes: float = 5.0,
     safety_buffer_minutes: float = 5.0,
+    people_ahead: int | None = None,
 ) -> ArrivalPlan:
-    """Phase 8.2 arrival plan with explicit travel safety buffer (not live traffic)."""
+    """Phase 8.2 / MVP arrival plan with explicit travel safety buffer (not live traffic)."""
     safety = max(float(safety_buffer_minutes), 0.0)
     checkin = max(float(check_in_buffer_minutes), 0.0)
 
@@ -163,6 +165,12 @@ def calculate_arrival_plan(
     report = service - timedelta(minutes=checkin)
 
     if base_travel_minutes is None or base_travel_minutes < 0:
+        if people_ahead is not None and people_ahead <= 2:
+            return ArrivalPlan(
+                "YOUR_TURN_APPROACHING", PLAN_STATUS_LABELS["YOUR_TURN_APPROACHING"],
+                queue_minutes, None, safety, None, checkin, service, report, None, None, None,
+                f"Only {people_ahead} ahead of you. Head to the waiting area and get ready to check in.",
+            )
         return ArrivalPlan(
             "ROUTING_UNAVAILABLE", PLAN_STATUS_LABELS["ROUTING_UNAVAILABLE"],
             queue_minutes, None, safety, None, checkin, service, report, None, None, None,
@@ -180,6 +188,10 @@ def calculate_arrival_plan(
             f"You may arrive about {format_duration(lateness)} after your recommended reporting deadline "
             "(buffered estimate; does not include live traffic)."
         )
+    elif people_ahead is not None and people_ahead <= 2:
+        lateness = None
+        status = "YOUR_TURN_APPROACHING"
+        msg = f"Only {people_ahead} ahead of you. Stay nearby and be ready for check-in."
     elif remaining < 2.0:
         lateness = None
         status = "LEAVE_NOW"

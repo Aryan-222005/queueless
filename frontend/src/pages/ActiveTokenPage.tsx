@@ -3,11 +3,13 @@ import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
+  Bell,
   Clock,
   ExternalLink,
   LocateFixed,
   MapPin,
   Phone,
+  QrCode,
   RefreshCw,
   Wifi,
   WifiOff,
@@ -167,9 +169,43 @@ export function ActiveTokenPage() {
       token.estimated_wait_minutes,
       effectiveTravelMin,
       token.queue.check_in_buffer,
-      safetyBufferMin
+      safetyBufferMin,
+      token.people_ahead
     );
   }, [token, nowTick, effectiveTravelMin, safetyBufferMin]);
+
+  // Expiring HMAC check-in code (zero PII) for QR / counter verification
+  const { data: checkinCode, refetch: refetchCheckinCode } = useQuery({
+    queryKey: ["token-checkin-code", tokenId],
+    queryFn: () =>
+      api<{ token_id: string; token_number: string; code: string; expires_in_seconds: number }>(
+        `/tokens/${tokenId}/checkin-code`
+      ),
+    enabled: Boolean(tokenId && token && (token.status === "CALLED" || token.status === "WAITING")),
+    refetchInterval: 4 * 60_000,
+    staleTime: 60_000,
+  });
+
+  // Optional native browser Notification when token transitions to CALLED (zero paid services)
+  const prevStatusRef = useRef<string | null>(null);
+  const [notifPerm, setNotifPerm] = useState<string>(() =>
+    typeof Notification !== "undefined" ? Notification.permission : "unsupported"
+  );
+  useEffect(() => {
+    if (!token) return;
+    if (prevStatusRef.current && prevStatusRef.current !== "CALLED" && token.status === "CALLED") {
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+        try {
+          new Notification(`Token ${token.token_number} Called`, {
+            body: `Proceed to ${token.counter || "the service counter"} at ${token.organization.name}.`,
+          });
+        } catch {
+          // ignore if browser blocks constructor
+        }
+      }
+    }
+    prevStatusRef.current = token.status;
+  }, [token]);
 
   const requestLocation = () => {
     setLocNotice(null);
@@ -247,11 +283,25 @@ export function ActiveTokenPage() {
   return (
     <div className="mx-auto max-w-3xl px-4 py-6 space-y-5">
       {/* Top bar */}
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <Link to="/app" className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-navy-900">
           <ArrowLeft className="h-4 w-4" /> Services
         </Link>
         <div className="flex items-center gap-2 text-xs text-slate-500">
+          {token.active && notifPerm === "default" && (
+            <button
+              type="button"
+              onClick={async () => {
+                if (typeof Notification !== "undefined") {
+                  const res = await Notification.requestPermission();
+                  setNotifPerm(res);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Bell className="h-3 w-3 text-teal-700" /> Browser alerts
+            </button>
+          )}
           {token.active && (
             <span className="inline-flex items-center gap-1">
               {wsStatus === "connected" ? (
@@ -286,14 +336,34 @@ export function ActiveTokenPage() {
 
         {/* Called / Serving prominence */}
         {token.status === "CALLED" && (
-          <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-950 space-y-1">
-            <p className="text-sm font-semibold">
-              It&apos;s your turn — proceed to {token.counter || "the service counter"}.
-            </p>
-            {token.grace_deadline && (
-              <p className="text-xs">
-                Please report by <strong>{formatClock(new Date(token.grace_deadline), tz)}</strong> to avoid a no-show.
+          <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-950 space-y-2.5">
+            <div className="space-y-1">
+              <p className="text-sm font-semibold">
+                It&apos;s your turn — proceed to {token.counter || "the service counter"}.
               </p>
+              {token.grace_deadline && (
+                <p className="text-xs">
+                  Please report by <strong>{formatClock(new Date(token.grace_deadline), tz)}</strong> to avoid a no-show.
+                </p>
+              )}
+            </div>
+            {checkinCode && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-white px-3 py-2 text-xs text-slate-700">
+                <div className="flex items-center gap-2 min-w-0">
+                  <QrCode className="h-5 w-5 shrink-0 text-navy-900" />
+                  <div className="min-w-0">
+                    <p className="font-semibold text-navy-900">Expiring Check-in Code (5 min TTL, no PII)</p>
+                    <p className="font-mono text-[11px] text-teal-800 break-all">{checkinCode.code}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => refetchCheckinCode()}
+                  className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  <RefreshCw className="h-3 w-3" /> Refresh
+                </button>
+              </div>
             )}
           </div>
         )}

@@ -126,6 +126,27 @@ def counter_status(counter_id: uuid.UUID, body: CounterStatusIn, user: CurrentUs
     return {"id": str(c.id), "status": c.status}
 
 
+class CheckInCodeIn(BaseModel):
+    code: str
+
+
+@router.post("/tokens/{token_id}/verify-checkin-code")
+def verify_checkin_code_endpoint(token_id: uuid.UUID, body: CheckInCodeIn, user: CurrentUser, db: DB):
+    from app.core.errors import AppError
+    from app.core.security import verify_checkin_code
+
+    if not verify_checkin_code(body.code, token_id):
+        raise AppError("Invalid or expired check-in code.", code="invalid_checkin_code")
+    t = queue_engine.staff_transition(db, user, token_id, "CHECKED_IN")
+    return {"id": str(t.id), "token_number": t.token_number, "status": t.status}
+
+
+@router.post("/tokens/{token_id}/priority")
+def priority(token_id: uuid.UUID, body: PriorityIn, user: CurrentUser, db: DB):
+    t = queue_engine.set_priority(db, user, token_id, body.category)
+    return {"id": str(t.id), "priority_category": t.priority_category}
+
+
 _ACTIONS = {"check-in": "CHECKED_IN", "start": "SERVING", "complete": "COMPLETED"}
 
 
@@ -139,12 +160,6 @@ def token_action(token_id: uuid.UUID, action: Literal["check-in", "start", "comp
     else:
         t = queue_engine.staff_transition(db, user, token_id, _ACTIONS[action])
     return {"id": str(t.id), "token_number": t.token_number, "status": t.status}
-
-
-@router.post("/tokens/{token_id}/priority")
-def priority(token_id: uuid.UUID, body: PriorityIn, user: CurrentUser, db: DB):
-    t = queue_engine.set_priority(db, user, token_id, body.category)
-    return {"id": str(t.id), "priority_category": t.priority_category}
 
 
 @router.get("/late-requests")

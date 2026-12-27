@@ -145,6 +145,18 @@ def arrival_plan(token_id: uuid.UUID, body: ArrivalPlanIn, user: CurrentUser, db
         safe(lambda r: r.set(key, body.travel_minutes, ex=1800))
 
 
+@router.get("/tokens/{token_id}/checkin-code")
+def checkin_code(token_id: uuid.UUID, user: CurrentUser, db: DB):
+    from app.core.errors import Conflict
+    from app.core.security import create_checkin_code
+
+    token = _own(db, user, token_id)
+    if token.status not in ("WAITING", "CALLED"):
+        raise Conflict("Check-in code is only available for waiting or called tokens.", code="invalid_state")
+    code, expires_at = create_checkin_code(token.id, ttl_seconds=300)
+    return {"code": code, "expires_at": expires_at, "token_number": token.token_number}
+
+
 @router.post("/routing/estimate")
 def route_estimate(body: RouteIn, user: CurrentUser, db: DB):
     """Coordinates are used for this request only; they are not persisted or logged."""
