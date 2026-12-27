@@ -1,10 +1,11 @@
 """Dedicated Claim Venue workflow for onboarding real OpenStreetMap establishments.
 
 Separate from generic organization registration:
-  * Preserves OSM element type, canonical OSM ID, and source metadata.
-  * Validates authorization declaration and establishment coordinates server-side.
+  * Requires complete physical address (>= 8 chars) and representative details.
+  * Normalizes city capitalization and rejects demo emails as official emails.
+  * Preserves original OSM metadata and audits representative modifications.
   * Prevents duplicate active claims (PENDING or APPROVED) via partial unique index.
-  * All claims remain PENDING until approved by a verified platform administrator.
+  * Claims remain PENDING until approved by a platform super-administrator (or verified admin).
 """
 
 import re
@@ -25,8 +26,6 @@ from app.services.notifications import audit
 
 router = APIRouter(prefix="/claims", tags=["claims"])
 
-ALLOWED_CATEGORIES = ("HEALTHCARE", "HOSPITAL", "BANK", "EDUCATION", "UNIVERSITY", "GOVERNMENT", "OFFICE", "OTHER")
-
 
 class ClaimVenueIn(BaseModel):
     osm_element_type: Literal["node", "way", "relation"]
@@ -35,7 +34,7 @@ class ClaimVenueIn(BaseModel):
     organization_name: str = Field(min_length=2, max_length=180)
     category: Literal["HEALTHCARE", "HOSPITAL", "BANK", "EDUCATION", "UNIVERSITY", "GOVERNMENT", "OFFICE", "OTHER"]
     subcategory: str | None = Field(None, max_length=64)
-    physical_address: str | None = Field(None, max_length=350)
+    physical_address: str = Field(min_length=8, max_length=350)
     city: str | None = Field(None, max_length=120)
     state: str | None = Field(None, max_length=120)
     postal_code: str | None = Field(None, max_length=32)
@@ -46,15 +45,24 @@ class ClaimVenueIn(BaseModel):
     representative_name: str = Field(min_length=2, max_length=120)
     designation: str = Field(min_length=2, max_length=120)
     official_email: EmailStr
-    contact_phone: str = Field(min_length=6, max_length=32)
+    contact_phone: str = Field(min_length=7, max_length=32, pattern=r"^[0-9+\-\s()]+$")
+    supporting_evidence: str | None = Field(None, max_length=500)
+    original_osm_metadata: dict = Field(default_factory=dict)
     authorization_declared: bool
 
 
 class ReviewClaimIn(BaseModel):
-    decision: Literal["APPROVED", "REJECTED"]
+    decision: Literal["APPROVED", "REJECTED", "CORRECTIONS_REQUESTED"]
+    review_notes: str | None = Field(None, max_length=500)
 
 
-def _serialize(c: VenueClaim) -> dict:
+def _norm_city(val: str | None) -> str | None:
+    if not val or not val.strip():
+        return None
+    return " ".join(w.capitalize() for w in val.strip().split())
+
+
+def serialize_claim(c: VenueClaim) -> dict:
     return {
         "id": str(c.id),
         "osm_element_type": c.osm_element_type,
@@ -75,105 +83,32 @@ def _serialize(c: VenueClaim) -> dict:
         "designation": c.designation,
         "official_email": c.official_email,
         "contact_phone": c.contact_phone,
+        "supporting_evidence": c.supporting_evidence,
+        "original_osm_metadata": c.original_osm_metadata or {},
         "status": c.status,
+        "review_notes": c.review_notes,
         "organization_id": str(c.organization_id) if c.organization_id else None,
         "created_at": c.created_at,
     }
 
 
-@router.post("", status_code=201)
-def submit_claim(body: ClaimVenueIn, user: CurrentUser, db: DB):
-    if not body.authorization_declared:
-        raise Conflict("You must confirm authorization to represent this establishment.", code="authorization_required")
-    if not body.osm_id.startswith(f"{body.osm_element_type}/"):
-        raise Conflict("OSM element type does not match OSM identifier.", code="osm_id_mismatch")
-
-    existing_org = db.scalar(
-        select(Organization.id).where(Organization.osm_id == body.osm_id, Organization.verification_status == "VERIFIED")
-    )
-    if existing_org:
-        raise Conflict("This establishment is already a verified participating venue.", code="already_claimed")
-
-    claim = VenueClaim(
-        osm_element_type=body.osm_element_type,
-        osm_id=body.osm_id,
-        source=body.source,
-        organization_name=body.organization_name.strip(),
-        category=body.category,
-        subcategory=body.subcategory.strip() if body.subcategory else None,
-        physical_address=body.physical_address.strip() if body.physical_address else None,
-        city=body.city.strip() if body.city else None,
-        state=body.state.strip() if body.state else None,
-        postal_code=body.postal_code.strip() if body.postal_code else None,
-        latitude=body.latitude,
-        longitude=body.longitude,
-        phone=body.phone.strip() if body.phone else None,
-        website=body.website.strip() if body.website else None,
-        representative_name=body.representative_name.strip(),
-        designation=body.designation.strip(),
-        official_email=body.official_email.lower(),
-        contact_phone=body.contact_phone.strip(),
-        authorization_declared=True,
-        status="PENDING",
-        submitted_by=user.id,
-    )
-    db.add(claim)
-    try:
-        db.flush()
-    except IntegrityError as exc:
-        db.rollback()
-        raise Conflict("An active claim already exists for this establishment.", code="duplicate_claim") from exc
-
-    audit(db, user.id, None, "venue_claim.submitted", "venue_claim", claim.id, osm_id=claim.osm_id)
-    db.commit()
-    return _serialize(claim) | {
-        "message": "Claim submitted and pending administrator verification. Live queues will activate only after approval."
-    }
-
-
-@router.get("/mine")
-def my_claims(user: CurrentUser, db: DB):
-    rows = db.scalars(
-        select(VenueClaim).where(VenueClaim.submitted_by == user.id).order_by(VenueClaim.created_at.desc())
-    ).all()
-    return {"items": [_serialize(c) for c in rows]}
-
-
-@router.post("/{claim_id}/review")
-def review_claim(claim_id: uuid.UUID, body: ReviewClaimIn, user: CurrentUser, db: DB):
-    """Approve or reject a pending venue claim. Only verified platform admins may review."""
-    is_verified_admin = db.scalar(
-        select(OrganizationMembership.id)
-        .join(Organization, Organization.id == OrganizationMembership.organization_id)
-        .where(
-            OrganizationMembership.user_id == user.id,
-            OrganizationMembership.role == "ADMIN",
-            OrganizationMembership.status == "ACTIVE",
-            Organization.verification_status == "VERIFIED",
-        )
-        .limit(1)
-    )
-    if not is_verified_admin:
-        raise Forbidden("Only verified administrators can review venue claims.")
-
-    claim = db.scalar(select(VenueClaim).where(VenueClaim.id == claim_id).with_for_update())
-    if not claim:
-        raise NotFound("Venue claim not found.")
-    if claim.status != "PENDING":
+def apply_claim_review(db, claim: VenueClaim, reviewer, decision: str, review_notes: str | None) -> VenueClaim:
+    if claim.status not in ("PENDING", "CORRECTIONS_REQUESTED"):
         raise Conflict(f"Claim has already been {claim.status.lower()}.", code="already_reviewed")
 
-    claim.status = body.decision
-    claim.reviewed_by = user.id
+    claim.status = decision
+    claim.review_notes = review_notes.strip() if review_notes else None
+    claim.reviewed_by = reviewer.id
     claim.reviewed_at = datetime.now(UTC)
 
-    if body.decision == "APPROVED":
+    if decision == "APPROVED":
         base_slug = re.sub(r"[^a-z0-9]+", "-", claim.organization_name.lower()).strip("-")[:50] or "venue"
         addr_parts = [p for p in (claim.physical_address, claim.city, claim.state, claim.postal_code) if p]
         org = Organization(
             name=claim.organization_name,
             slug=f"{base_slug}-{uuid.uuid4().hex[:6]}",
             organization_type=claim.category,
-            physical_address=", ".join(addr_parts) if addr_parts else claim.organization_name,
+            physical_address=", ".join(dict.fromkeys(addr_parts)) if addr_parts else claim.organization_name,
             locality=claim.city,
             latitude=claim.latitude,
             longitude=claim.longitude,
@@ -191,10 +126,97 @@ def review_claim(claim_id: uuid.UUID, body: ReviewClaimIn, user: CurrentUser, db
         db.flush()
         claim.organization_id = org.id
         db.add(OrganizationMembership(organization_id=org.id, user_id=claim.submitted_by, role="ADMIN", status="ACTIVE"))
-        audit(db, user.id, org.id, "venue_claim.approved", "venue_claim", claim.id, osm_id=claim.osm_id)
+        audit(db, reviewer.id, org.id, "venue_claim.approved", "venue_claim", claim.id, osm_id=claim.osm_id)
     else:
-        audit(db, user.id, None, "venue_claim.rejected", "venue_claim", claim.id, osm_id=claim.osm_id)
+        audit(db, reviewer.id, None, f"venue_claim.{decision.lower()}", "venue_claim", claim.id,
+              osm_id=claim.osm_id, notes=claim.review_notes)
 
     db.commit()
     cache_delete_prefix("orgs:")
-    return _serialize(claim)
+    return claim
+
+
+@router.post("", status_code=201)
+def submit_claim(body: ClaimVenueIn, user: CurrentUser, db: DB):
+    if not body.authorization_declared:
+        raise Conflict("You must confirm authorization to represent this establishment.", code="authorization_required")
+    if not body.osm_id.startswith(f"{body.osm_element_type}/"):
+        raise Conflict("OSM element type does not match OSM identifier.", code="osm_id_mismatch")
+    if body.official_email.lower().endswith("@demo.queueless.dev"):
+        raise Conflict("Please enter an official organization email rather than a demo account email.", code="invalid_official_email")
+
+    existing_org = db.scalar(
+        select(Organization.id).where(Organization.osm_id == body.osm_id, Organization.verification_status == "VERIFIED")
+    )
+    if existing_org:
+        raise Conflict("This establishment is already a verified participating venue.", code="already_claimed")
+
+    norm_city = _norm_city(body.city)
+    orig = body.original_osm_metadata or {}
+    # Audit any representative modifications compared to original OSM metadata
+    changes = {}
+    for field, submitted_val in (
+        ("name", body.organization_name.strip()),
+        ("address", body.physical_address.strip()),
+        ("city", norm_city),
+        ("latitude", body.latitude),
+        ("longitude", body.longitude),
+    ):
+        if field in orig and orig.get(field) != submitted_val:
+            changes[field] = {"from": orig.get(field), "to": submitted_val}
+
+    claim = VenueClaim(
+        osm_element_type=body.osm_element_type,
+        osm_id=body.osm_id,
+        source=body.source,
+        organization_name=body.organization_name.strip(),
+        category=body.category,
+        subcategory=body.subcategory.strip() if body.subcategory else None,
+        physical_address=body.physical_address.strip(),
+        city=norm_city,
+        state=body.state.strip() if body.state else None,
+        postal_code=body.postal_code.strip() if body.postal_code else None,
+        latitude=body.latitude,
+        longitude=body.longitude,
+        phone=body.phone.strip() if body.phone else None,
+        website=body.website.strip() if body.website else None,
+        representative_name=body.representative_name.strip(),
+        designation=body.designation.strip(),
+        official_email=body.official_email.lower(),
+        contact_phone=body.contact_phone.strip(),
+        supporting_evidence=body.supporting_evidence.strip() if body.supporting_evidence else None,
+        original_osm_metadata=orig,
+        authorization_declared=True,
+        status="PENDING",
+        submitted_by=user.id,
+    )
+    db.add(claim)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise Conflict("An active claim already exists for this establishment.", code="duplicate_claim") from exc
+
+    audit(db, user.id, None, "venue_claim.submitted", "venue_claim", claim.id, osm_id=claim.osm_id, changes=changes)
+    db.commit()
+    return serialize_claim(claim) | {
+        "message": "Claim submitted and pending administrator verification. Live queues will activate only after manual approval."
+    }
+
+
+@router.get("/mine")
+def my_claims(user: CurrentUser, db: DB):
+    rows = db.scalars(
+        select(VenueClaim).where(VenueClaim.submitted_by == user.id).order_by(VenueClaim.created_at.desc())
+    ).all()
+    return {"items": [serialize_claim(c) for c in rows]}
+
+
+@router.post("/{claim_id}/review")
+def review_claim(claim_id: uuid.UUID, body: ReviewClaimIn, user: CurrentUser, db: DB):
+    if not user.is_superadmin:
+        raise Forbidden("Only platform super-administrators can review venue claims.")
+    claim = db.scalar(select(VenueClaim).where(VenueClaim.id == claim_id).with_for_update())
+    if not claim:
+        raise NotFound("Venue claim not found.")
+    return serialize_claim(apply_claim_review(db, claim, user, body.decision, body.review_notes))

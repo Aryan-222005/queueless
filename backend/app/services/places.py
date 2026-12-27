@@ -135,6 +135,11 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
     government = (tags.get("government") or "").lower()
 
     # --- HEALTHCARE (check specific subcategories before generic hospital/clinic) ---
+    low_name = name.lower()
+    is_pharmacy_store = any(
+        k in low_name for k in ("medical shop", "medical store", "chemist", "pharmacy", "druggist", "medicos")
+    ) and not any(k in low_name for k in ("hospital", "nursing home", "medical college"))
+
     if amenity == "pharmacy" or healthcare == "pharmacy" or shop == "chemist":
         return "HEALTHCARE", "Pharmacies"
     if amenity == "dentist" or healthcare == "dentist" or "dental" in speciality:
@@ -144,10 +149,9 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
     if healthcare == "optometrist" or "ophthalmology" in speciality or "optometry" in speciality:
         return "HEALTHCARE", "Eye care centres"
     if amenity == "clinic" or amenity == "doctors" or healthcare in ("clinic", "doctor", "centre"):
-        return "HEALTHCARE", "Clinics"
+        return ("HEALTHCARE", "Pharmacies") if is_pharmacy_store else ("HEALTHCARE", "Clinics")
     if amenity == "hospital" or healthcare == "hospital":
-        # Conservative guard: if tagged with shop=* alongside hospital, treat as pharmacy/retail not hospital
-        if shop:
+        if shop or is_pharmacy_store:
             return "HEALTHCARE", "Pharmacies"
         return "HEALTHCARE", "Hospitals"
 

@@ -138,7 +138,18 @@ export function LocationPickerModal() {
         maxZoom: 19,
       }).addTo(map);
 
-      const marker = L.marker([draft.lat, draft.lng], { draggable: true }).addTo(map);
+      const pinIcon = L.divIcon
+        ? L.divIcon({
+            className: "queueless-map-pin",
+            html: `<svg width="28" height="36" viewBox="0 0 28 36" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M14 0C6.268 0 0 6.268 0 14c0 9.625 14 22 14 22s14-12.375 14-22C28 6.268 21.732 0 14 0z" fill="#0D9488"/><circle cx="14" cy="13" r="5" fill="#FFFFFF"/></svg>`,
+            iconSize: [28, 36],
+            iconAnchor: [14, 36],
+          })
+        : undefined;
+      const marker = L.marker([draft.lat, draft.lng], {
+        draggable: true,
+        ...(pinIcon ? { icon: pinIcon } : {}),
+      }).addTo(map);
       marker.on("dragend", () => {
         const pos = marker.getLatLng();
         updateDraftPin(pos.lat, pos.lng, "manual", null);

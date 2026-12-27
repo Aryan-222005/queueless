@@ -93,7 +93,7 @@ def _osrm(base: str, osrm_profile: str, public_profile: str, name: str, o, d) ->
     try:
         resp = httpx.get(
             url,
-            params={"overview": "full", "geometries": "geojson"},
+            params={"overview": "simplified", "geometries": "geojson"},
             timeout=s.routing_timeout_seconds,
             headers={"User-Agent": s.osm_user_agent},
         )

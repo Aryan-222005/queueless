@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -19,6 +19,7 @@ import {
   Phone,
   Search,
   Users,
+  X,
 } from "lucide-react";
 import { api, ApiError } from "../services/api";
 import { useAuthStore } from "../stores/auth";
@@ -70,7 +71,7 @@ export function HomePage() {
   const [subcategory, setSubcategory] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [placeSort, setPlaceSort] = useState<PlaceSort>("road_distance");
+  const [placeSort, setPlaceSort] = useState<PlaceSort>("straight_line");
   const [viewMode, setViewMode] = useState<"list" | "map">("list");
   const [selectedQueueId, setSelectedQueueId] = useState<string | null>(pendingQueueId);
   const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null);
@@ -78,14 +79,15 @@ export function HomePage() {
   const [routePreviews, setRoutePreviews] = useState<Record<string, RouteEstimate>>({});
   const [routeLoadingKey, setRouteLoadingKey] = useState<string | null>(null);
   const idemKeyRef = useRef<string | null>(null);
-  const routeAbortRef = useRef<AbortController | null>(null);
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
 
-  // Clear cached route previews & abort in-flight route fetches when location or travel mode changes
+  const routeCacheKey = (id: string, mode = travelMode) =>
+    location ? `${location.lat.toFixed(4)},${location.lng.toFixed(4)}|${id}|${mode}` : `${id}|${mode}`;
+
+  // Clear active expanded preview when location changes (cached routes remain keyed by origin+dest+mode)
   useEffect(() => {
-    routeAbortRef.current?.abort();
-    setRoutePreviews({});
-    setRouteLoadingKey(null);
-  }, [location?.lat, location?.lng, revision, travelMode]);
+    setSelectedPlaceId(null);
+  }, [location?.lat, location?.lng, revision]);
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebouncedQuery(searchInput.trim()), 250);
@@ -213,12 +215,12 @@ export function HomePage() {
     bookMutation.mutate(queueId);
   };
 
-  const loadRoutePreview = async (key: string, destLat: number, destLng: number, mode = travelMode) => {
+  const loadRoutePreview = async (id: string, destLat: number, destLng: number, mode = travelMode) => {
     if (!location) return;
-    routeAbortRef.current?.abort();
-    const ctrl = new AbortController();
-    routeAbortRef.current = ctrl;
-    setRouteLoadingKey(key);
+    const ck = routeCacheKey(id, mode);
+    if (routePreviews[ck]?.available || inFlightKeysRef.current.has(ck)) return;
+    inFlightKeysRef.current.add(ck);
+    setRouteLoadingKey(ck);
     try {
       const res = await api<RouteEstimate>("/routing/preview", {
         method: "POST",
@@ -229,14 +231,13 @@ export function HomePage() {
           dest_lng: destLng,
           profile: mode,
         },
-        signal: ctrl.signal,
       });
-      setRoutePreviews((prev) => ({ ...prev, [key]: res }));
-    } catch (err: any) {
-      if (err?.name === "AbortError") return;
-      setRoutePreviews((prev) => ({ ...prev, [key]: { available: false, reason: "network_error" } }));
+      setRoutePreviews((prev) => ({ ...prev, [ck]: res }));
+    } catch {
+      setRoutePreviews((prev) => ({ ...prev, [ck]: { available: false, reason: "network_error" } }));
     } finally {
-      setRouteLoadingKey((cur) => (cur === key ? null : cur));
+      inFlightKeysRef.current.delete(ck);
+      setRouteLoadingKey((cur) => (cur === ck ? null : cur));
     }
   };
 
@@ -255,6 +256,16 @@ export function HomePage() {
     }
   }, [user, pendingQueueId]);
 
+  // Auto-load route when user switches travel mode while a venue preview is open
+  useEffect(() => {
+    if (!selectedPlaceId || !location) return;
+    const p = (placesData?.items || []).find((item) => item.osm_id === selectedPlaceId);
+    if (p) {
+      loadRoutePreview(p.osm_id, p.latitude, p.longitude, travelMode);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [travelMode, selectedPlaceId]);
+
   const activeTokens = activeData?.items || [];
   const organizations = useMemo(() => orgsData?.items || [], [orgsData?.items]);
 
@@ -271,8 +282,9 @@ export function HomePage() {
   }, [placesData?.items, organizations]);
 
   const hasAnyRoadEstimate = useMemo(
-    () => rawPlaces.some((p) => routePreviews[p.osm_id]?.available),
-    [rawPlaces, routePreviews]
+    () => rawPlaces.some((p) => routePreviews[routeCacheKey(p.osm_id)]?.available),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rawPlaces, routePreviews, travelMode, location?.lat, location?.lng]
   );
 
   const places = useMemo(() => {
@@ -283,18 +295,18 @@ export function HomePage() {
       list.sort((a, b) => a.straight_line_distance_m - b.straight_line_distance_m);
     } else if (placeSort === "travel_time") {
       list.sort((a, b) => {
-        const ra = routePreviews[a.osm_id];
-        const rb = routePreviews[b.osm_id];
+        const ra = routePreviews[routeCacheKey(a.osm_id)];
+        const rb = routePreviews[routeCacheKey(b.osm_id)];
         const da = ra?.available && ra.duration_s != null ? ra.duration_s : Infinity;
         const db = rb?.available && rb.duration_s != null ? rb.duration_s : Infinity;
         if (da !== db) return da - db;
         return a.straight_line_distance_m - b.straight_line_distance_m;
       });
     } else {
-      // road_distance (falls back to straight-line where road route not yet fetched)
+      // road_distance (loaded road routes first, unloaded fall back to straight-line)
       list.sort((a, b) => {
-        const ra = routePreviews[a.osm_id];
-        const rb = routePreviews[b.osm_id];
+        const ra = routePreviews[routeCacheKey(a.osm_id)];
+        const rb = routePreviews[routeCacheKey(b.osm_id)];
         const da = ra?.available && ra.distance_m != null ? ra.distance_m : Infinity;
         const db = rb?.available && rb.distance_m != null ? rb.distance_m : Infinity;
         if (da !== db) return da - db;
@@ -302,9 +314,10 @@ export function HomePage() {
       });
     }
     return list;
-  }, [rawPlaces, placeSort, routePreviews]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rawPlaces, placeSort, routePreviews, travelMode, location?.lat, location?.lng]);
 
-  const activeRouteGeometry = selectedPlaceId ? routePreviews[selectedPlaceId]?.geometry || null : null;
+  const activeRouteGeometry = selectedPlaceId ? routePreviews[routeCacheKey(selectedPlaceId)]?.geometry || null : null;
   const subcatOptions = SUBCATEGORIES[category] || [];
 
   return (
@@ -426,9 +439,9 @@ export function HomePage() {
             aria-label="Sort establishments"
             className="rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-700"
           >
-            <option value="road_distance">Sort: Nearest by road distance</option>
-            <option value="travel_time">Sort: Shortest travel time</option>
-            <option value="straight_line">Sort: Straight-line distance</option>
+            <option value="straight_line">Sort: Nearest (straight-line)</option>
+            <option value="road_distance">Sort: Road distance (loaded routes first)</option>
+            <option value="travel_time">Sort: Travel time (loaded routes first)</option>
             <option value="name">Sort: Name (A–Z)</option>
           </select>
         </div>
@@ -604,7 +617,7 @@ export function HomePage() {
               <div className="space-y-4">
                 {organizations.map((org) => {
                   const industry = meta?.industries[org.type];
-                  const orgRoute = routePreviews[`org:${org.id}`];
+                  const orgRoute = routePreviews[routeCacheKey(`org:${org.id}`)];
                   const travelMin =
                     orgRoute?.available && orgRoute.duration_s != null ? Math.round(orgRoute.duration_s / 60) : null;
 
@@ -876,150 +889,228 @@ export function HomePage() {
                 {subcategory ? ` in ${subcategory}` : ""}.
               </div>
             ) : (
-              <div className="grid gap-3 md:grid-cols-2">
-                {places.map((p) => {
+              <div className="grid gap-3 md:grid-cols-2 items-start">
+                {places.map((p, idx) => {
+                  const ck = routeCacheKey(p.osm_id);
                   const expanded = selectedPlaceId === p.osm_id;
-                  const route = routePreviews[p.osm_id];
-                  const loadingRoute = routeLoadingKey === p.osm_id;
+                  const route = routePreviews[ck];
+                  const loadingRoute = routeLoadingKey === ck;
                   const osmDirUrl = osmDirectionsUrl(
                     { lat: location.lat, lng: location.lng },
                     { lat: p.latitude, lng: p.longitude },
                     travelMode
                   );
 
+                  // Place the full-width route preview directly below the selected card's row
+                  const selectedIdx = selectedPlaceId ? places.findIndex((x) => x.osm_id === selectedPlaceId) : -1;
+                  const rowEndIdx =
+                    selectedIdx >= 0 ? Math.min(places.length - 1, selectedIdx % 2 === 0 ? selectedIdx + 1 : selectedIdx) : -1;
+                  const showPreviewAfter = selectedIdx >= 0 && idx === rowEndIdx;
+                  const previewPlace = showPreviewAfter ? places[selectedIdx] : null;
+                  const previewCk = previewPlace ? routeCacheKey(previewPlace.osm_id) : "";
+                  const previewRoute = previewPlace ? routePreviews[previewCk] : undefined;
+                  const previewLoading = Boolean(previewPlace && routeLoadingKey === previewCk);
+
                   return (
-                    <article
-                      key={p.osm_id}
-                      className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5 hover:border-slate-300 transition-colors"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
-                              <IndustryIcon type={p.type} className="h-3 w-3 text-teal-700" />
-                              {p.subcategory || meta?.industries[p.type]?.short || p.type}
-                            </span>
-                            <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                              Discovery only
-                            </span>
+                    <Fragment key={p.osm_id}>
+                      <article
+                        className={`rounded-xl border bg-white p-4 space-y-2.5 transition-colors ${
+                          expanded ? "border-teal-600 ring-1 ring-teal-200" : "border-slate-200 hover:border-slate-300"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
+                                <IndustryIcon type={p.type} className="h-3 w-3 text-teal-700" />
+                                {p.subcategory || meta?.industries[p.type]?.short || p.type}
+                              </span>
+                              <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                Discovery only
+                              </span>
+                            </div>
+                            <h3 className="text-sm font-semibold text-navy-900 leading-snug">{p.name}</h3>
+                            {p.address && <p className="text-xs text-slate-500 line-clamp-1">{p.address}</p>}
                           </div>
-                          <h3 className="text-sm font-semibold text-navy-900 leading-snug">{p.name}</h3>
-                          {p.address && <p className="text-xs text-slate-500 line-clamp-1">{p.address}</p>}
+
+                          {/* Road distance & duration primary when available; straight-line clearly labelled */}
+                          <div className="shrink-0 text-right">
+                            {route?.available && route.distance_m != null ? (
+                              <>
+                                <p className="text-xs font-semibold text-teal-800">
+                                  {formatDistance(route.distance_m)} road
+                                </p>
+                                <p className="text-[11px] text-slate-600">
+                                  {formatDuration((route.duration_s || 0) / 60)} ({route.profile})
+                                </p>
+                              </>
+                            ) : (
+                              <p className="text-xs text-slate-600">
+                                {formatDistance(p.straight_line_distance_m)}{" "}
+                                <span className="text-[10px] text-slate-400 block">straight-line</span>
+                              </p>
+                            )}
+                          </div>
                         </div>
 
-                        {/* Road distance & duration primary when available; straight-line clearly labelled */}
-                        <div className="shrink-0 text-right">
-                          {route?.available && route.distance_m != null ? (
-                            <>
-                              <p className="text-xs font-semibold text-teal-800">
-                                {formatDistance(route.distance_m)} road
-                              </p>
-                              <p className="text-[11px] text-slate-600">
-                                {formatDuration((route.duration_s || 0) / 60)} ({route.profile})
-                              </p>
-                            </>
-                          ) : (
-                            <p className="text-xs text-slate-600">
-                              {formatDistance(p.straight_line_distance_m)}{" "}
-                              <span className="text-[10px] text-slate-400 block">straight-line</span>
-                            </p>
+                        {/* Real OSM metadata — only shown when genuinely present */}
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+                          {p.opening_hours && (
+                            <span className="inline-flex items-center gap-1">
+                              <Clock className="h-3 w-3 text-slate-400" /> {p.opening_hours}
+                            </span>
+                          )}
+                          {p.phone && (
+                            <a href={`tel:${p.phone}`} className="inline-flex items-center gap-1 text-teal-700 hover:underline">
+                              <Phone className="h-3 w-3" /> {p.phone}
+                            </a>
+                          )}
+                          {p.website && (
+                            <a
+                              href={p.website.startsWith("http") ? p.website : `https://${p.website}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-teal-700 hover:underline"
+                            >
+                              <Globe className="h-3 w-3" /> Website
+                            </a>
                           )}
                         </div>
-                      </div>
 
-                      {/* Real OSM metadata — only shown when genuinely present */}
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
-                        {p.opening_hours && (
-                          <span className="inline-flex items-center gap-1">
-                            <Clock className="h-3 w-3 text-slate-400" /> {p.opening_hours}
-                          </span>
-                        )}
-                        {p.phone && (
-                          <a href={`tel:${p.phone}`} className="inline-flex items-center gap-1 text-teal-700 hover:underline">
-                            <Phone className="h-3 w-3" /> {p.phone}
-                          </a>
-                        )}
-                        {p.website && (
-                          <a
-                            href={p.website.startsWith("http") ? p.website : `https://${p.website}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-teal-700 hover:underline"
-                          >
-                            <Globe className="h-3 w-3" /> Website
-                          </a>
-                        )}
-                      </div>
-
-                      {/* Road route status + in-app Leaflet route preview */}
-                      {route && !route.available && (
-                        <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
-                          {route.reason === "profile_not_supported"
-                            ? `Routing profile "${travelMode}" is unavailable for the configured provider.`
-                            : `Road routing unavailable (${route.reason}). Straight-line distance: ${formatDistance(
-                                route.straight_line_distance_m ?? p.straight_line_distance_m
-                              )}.`}
-                        </div>
-                      )}
-
-                      {expanded && route?.available && (
-                        <div className="space-y-2 pt-1">
-                          <p className="text-[11px] text-slate-500">
-                            OSRM {route.profile} route (does not include live traffic). Straight-line:{" "}
-                            {formatDistance(p.straight_line_distance_m)}.
-                          </p>
-                          <Suspense fallback={<div className="h-56 rounded-lg bg-slate-100 animate-pulse" />}>
-                            <RouteMap
-                              destination={{ latitude: p.latitude, longitude: p.longitude }}
-                              destinationLabel={p.name}
-                              origin={{ lat: location.lat, lng: location.lng }}
-                              geometry={route.geometry || null}
-                              isSimulated={route.is_simulated}
-                              onSelectOrigin={() => {}}
-                            />
-                          </Suspense>
-                        </div>
-                      )}
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
-                        <button
-                          type="button"
-                          disabled={loadingRoute}
-                          onClick={() => {
-                            const willExpand = !expanded;
-                            setSelectedPlaceId(willExpand ? p.osm_id : null);
-                            if (willExpand && !route) {
-                              loadRoutePreview(p.osm_id, p.latitude, p.longitude);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 text-xs font-medium text-navy-900 hover:text-teal-700"
-                        >
-                          {loadingRoute ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Navigation className="h-3.5 w-3.5" />
-                          )}
-                          {expanded ? "Hide route map" : route?.available ? "Show route map" : `Road ETA & map (${travelMode})`}
-                        </button>
-                        <div className="flex items-center gap-3 text-xs">
-                          <a
-                            href={osmDirUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-slate-600 hover:text-navy-900"
-                          >
-                            External directions <ExternalLink className="h-3 w-3" />
-                          </a>
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
                           <button
                             type="button"
-                            onClick={() => handleClaimVenue(p)}
-                            className="font-medium text-teal-700 hover:underline"
+                            onClick={() => {
+                              if (expanded) {
+                                setSelectedPlaceId(null);
+                              } else {
+                                setSelectedPlaceId(p.osm_id);
+                                if (!route?.available) {
+                                  loadRoutePreview(p.osm_id, p.latitude, p.longitude, travelMode);
+                                }
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-navy-900 hover:text-teal-700"
                           >
-                            Claim Venue
+                            {loadingRoute ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-700" />
+                            ) : (
+                              <Navigation className="h-3.5 w-3.5" />
+                            )}
+                            {expanded ? "Hide route map" : route?.available ? "Show route map" : `Road ETA & map (${travelMode})`}
                           </button>
+                          <div className="flex items-center gap-3 text-xs">
+                            <a
+                              href={osmDirUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-slate-600 hover:text-navy-900"
+                            >
+                              External directions <ExternalLink className="h-3 w-3" />
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => handleClaimVenue(p)}
+                              className="font-medium text-teal-700 hover:underline"
+                            >
+                              Claim Venue
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    </article>
+                      </article>
+
+                      {/* Responsive full-width route preview directly below the selected card row */}
+                      {showPreviewAfter && previewPlace && (
+                        <div className="md:col-span-2 rounded-xl border border-teal-200 bg-white p-4 space-y-3 shadow-sm">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-navy-900 truncate">
+                                Route to {previewPlace.name}
+                              </p>
+                              <p className="text-xs text-slate-500">
+                                {previewLoading
+                                  ? `Calculating ${travelMode} route via OSRM…`
+                                  : previewRoute?.available && previewRoute.distance_m != null
+                                  ? `${formatDistance(previewRoute.distance_m)} road · ${formatDuration(
+                                      (previewRoute.duration_s || 0) / 60
+                                    )} (${previewRoute.profile}, no live traffic) · Straight-line: ${formatDistance(
+                                      previewPlace.straight_line_distance_m
+                                    )}`
+                                  : `Straight-line distance: ${formatDistance(previewPlace.straight_line_distance_m)}`}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <div className="inline-flex items-center gap-1 text-xs">
+                                {(["driving", "walking", "cycling"] as const).map((m) => (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    onClick={() => setTravelMode(m)}
+                                    className={`rounded-md border px-2 py-1 capitalize font-medium ${
+                                      travelMode === m
+                                        ? "border-navy-900 bg-navy-900 text-white"
+                                        : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                                    }`}
+                                  >
+                                    {m}
+                                  </button>
+                                ))}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedPlaceId(null)}
+                                aria-label="Close route preview"
+                                className="rounded-md p-1 text-slate-500 hover:bg-slate-100"
+                              >
+                                <X className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {previewLoading && !previewRoute?.available ? (
+                            <div className="flex h-56 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-600">
+                              <Loader2 className="h-4 w-4 animate-spin text-teal-700" />
+                              Loading {travelMode} road route from OpenStreetMap OSRM…
+                            </div>
+                          ) : previewRoute && !previewRoute.available ? (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2.5 text-xs text-amber-900">
+                              <span>
+                                {previewRoute.reason === "profile_not_supported"
+                                  ? `Routing profile "${travelMode}" is unavailable for the configured provider.`
+                                  : `Road routing unavailable (${previewRoute.reason}). Straight-line distance: ${formatDistance(
+                                      previewRoute.straight_line_distance_m ?? previewPlace.straight_line_distance_m
+                                    )}.`}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRoutePreviews((prev) => {
+                                    const copy = { ...prev };
+                                    delete copy[previewCk];
+                                    return copy;
+                                  });
+                                  loadRoutePreview(previewPlace.osm_id, previewPlace.latitude, previewPlace.longitude, travelMode);
+                                }}
+                                className="rounded bg-amber-900 px-2.5 py-1 text-white hover:bg-amber-800"
+                              >
+                                Retry route
+                              </button>
+                            </div>
+                          ) : previewRoute?.available ? (
+                            <Suspense fallback={<div className="h-64 rounded-lg bg-slate-100 animate-pulse" />}>
+                              <RouteMap
+                                destination={{ latitude: previewPlace.latitude, longitude: previewPlace.longitude }}
+                                destinationLabel={previewPlace.name}
+                                origin={{ lat: location.lat, lng: location.lng }}
+                                geometry={previewRoute.geometry || null}
+                                isSimulated={previewRoute.is_simulated}
+                                onSelectOrigin={() => {}}
+                              />
+                            </Suspense>
+                          ) : null}
+                        </div>
+                      )}
+                    </Fragment>
                   );
                 })}
               </div>

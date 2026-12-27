@@ -7,6 +7,7 @@ vi.mock("leaflet", () => ({
   default: {
     map: vi.fn(() => ({ on: vi.fn(), remove: vi.fn() })),
     tileLayer: vi.fn(() => ({ addTo: vi.fn() })),
+    divIcon: vi.fn((opts) => ({ options: opts })),
     marker: vi.fn(() => ({ addTo: vi.fn().mockReturnThis(), on: vi.fn(), setLatLng: vi.fn() })),
   },
 }));
@@ -26,7 +27,7 @@ const netraKendra: DiscoveryPlace = {
   type: "HEALTHCARE",
   subcategory: "Eye care centres",
   address: "MG Road, Sanjay Place, Agra",
-  city: "Agra",
+  city: "agra",
   state: "Uttar Pradesh",
   postal_code: "282002",
   locality: "Sanjay Place",
@@ -43,7 +44,7 @@ describe("ClaimVenuePage metadata prefill and coordinate correctness", () => {
   beforeEach(() => {
     window.sessionStorage.clear();
     useAuthStore.setState({
-      user: { id: "u-1", full_name: "Rep User", email: "rep@clinic.example", phone: "+91-9999999999", memberships: [] },
+      user: { id: "u-1", full_name: "Rep User", email: "customer@demo.queueless.dev", phone: "+91-9999999999", memberships: [] },
       accessToken: "tok",
       initialized: true,
       pendingQueueId: null,
@@ -64,7 +65,7 @@ describe("ClaimVenuePage metadata prefill and coordinate correctness", () => {
     );
   });
 
-  it("prefills Netra Kendra metadata and exact establishment coordinates (never customer coordinates)", () => {
+  it("prefills Netra Kendra metadata, normalizes city, leaves official email blank, and uses establishment coordinates", () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
@@ -79,10 +80,14 @@ describe("ClaimVenuePage metadata prefill and coordinate correctness", () => {
     expect(screen.getByDisplayValue("Netra Kendra")).toBeInTheDocument();
     expect(screen.getByDisplayValue("Eye care centres")).toBeInTheDocument();
     expect(screen.getByDisplayValue("MG Road, Sanjay Place, Agra")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("Agra")).toBeInTheDocument();
     expect(screen.getByDisplayValue("282002")).toBeInTheDocument();
     expect(screen.getByText(/27\.199123, 78\.006456/)).toBeInTheDocument();
     expect(screen.queryByText(/27\.111111/)).not.toBeInTheDocument();
     expect(screen.getByText(/OSM node\/99887766/)).toBeInTheDocument();
     expect(screen.getByText(/Unavailable in OpenStreetMap/)).toBeInTheDocument();
+    // Official email must NOT be prefilled with customer's personal/demo email
+    const emailInput = screen.getByLabelText(/Official organization email/i) as HTMLInputElement;
+    expect(emailInput.value).toBe("");
   });
 });

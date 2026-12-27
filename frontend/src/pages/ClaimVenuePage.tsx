@@ -9,6 +9,24 @@ import type { DiscoveryPlace } from "../types/api";
 
 const CLAIM_DRAFT_KEY = "queueless_pending_claim_place";
 
+const SUBCATEGORIES_BY_CATEGORY: Record<string, string[]> = {
+  HEALTHCARE: ["Hospitals", "Clinics", "Diagnostic centres", "Dental clinics", "Eye care centres", "Pharmacies"],
+  BANK: ["Bank branches", "Cooperative banks", "Microfinance & NBFC"],
+  EDUCATION: ["Universities", "Colleges", "Schools", "Administrative offices"],
+  GOVERNMENT: ["Government offices", "Courts", "Public post offices", "Municipal offices", "Citizen service centres"],
+  OFFICE: ["Corporate offices", "Customer service centres", "Professional offices"],
+  OTHER: ["Service centre", "Other"],
+};
+
+function normalizeCity(raw?: string | null): string {
+  if (!raw) return "";
+  return raw
+    .trim()
+    .split(/\s+/)
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : ""))
+    .join(" ");
+}
+
 function loadPlaceFromStateOrSession(statePlace?: DiscoveryPlace): DiscoveryPlace | null {
   if (statePlace) {
     try {
@@ -34,13 +52,13 @@ export function ClaimVenuePage() {
   const statePlace = (routerLocation.state as { place?: DiscoveryPlace } | null)?.place;
   const [place] = useState<DiscoveryPlace | null>(() => loadPlaceFromStateOrSession(statePlace));
 
-  // Strictly populated from the selected establishment's metadata — NEVER customer coordinates.
+  // Strictly populated from the selected establishment's metadata — NEVER customer coordinates or personal email.
   const [form, setForm] = useState(() => ({
     organization_name: place?.name || "",
     category: place?.type || "OTHER",
     subcategory: place?.subcategory || "",
     physical_address: place?.address || "",
-    city: place?.city || place?.locality || "",
+    city: normalizeCity(place?.city || place?.locality || ""),
     state: place?.state || "",
     postal_code: place?.postal_code || "",
     latitude: place ? place.latitude : 0,
@@ -49,8 +67,9 @@ export function ClaimVenuePage() {
     website: place?.website || "",
     representative_name: user?.full_name || "",
     designation: "",
-    official_email: user?.email || "",
+    official_email: "",
     contact_phone: user?.phone || "",
+    supporting_evidence: "",
     authorization_declared: false,
   }));
 
@@ -60,7 +79,7 @@ export function ClaimVenuePage() {
   const mapElRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
 
-  // Draggable map pin initialized strictly to the ESTABLISHMENT's actual coordinates
+  // Draggable map pin initialized strictly to the ESTABLISHMENT's actual coordinates using custom SVG DivIcon
   useEffect(() => {
     if (!place || !mapElRef.current || mapRef.current) return;
     const map = L.map(mapElRef.current, { center: [place.latitude, place.longitude], zoom: 16 });
@@ -68,7 +87,18 @@ export function ClaimVenuePage() {
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
       maxZoom: 19,
     }).addTo(map);
-    const marker = L.marker([place.latitude, place.longitude], { draggable: true }).addTo(map);
+    const pinIcon = L.divIcon
+      ? L.divIcon({
+          className: "queueless-claim-pin",
+          html: `<svg width="28" height="36" viewBox="0 0 28 36" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M14 0C6.268 0 0 6.268 0 14c0 9.625 14 22 14 22s14-12.375 14-22C28 6.268 21.732 0 14 0z" fill="#0F172A"/><circle cx="14" cy="13" r="5" fill="#14B8A6"/></svg>`,
+          iconSize: [28, 36],
+          iconAnchor: [14, 36],
+        })
+      : undefined;
+    const marker = L.marker([place.latitude, place.longitude], {
+      draggable: true,
+      ...(pinIcon ? { icon: pinIcon } : {}),
+    }).addTo(map);
     marker.on("dragend", () => {
       const p = marker.getLatLng();
       setForm((prev) => ({ ...prev, latitude: Number(p.lat.toFixed(6)), longitude: Number(p.lng.toFixed(6)) }));
@@ -96,28 +126,45 @@ export function ClaimVenuePage() {
   const submit = useMutation({
     mutationFn: () => {
       if (!place) throw new Error("No establishment selected.");
+      if (form.physical_address.trim().length < 8) {
+        throw new ApiError(400, "invalid_address", "Please provide a complete physical address (at least 8 characters).");
+      }
       return api("/claims", {
         method: "POST",
         body: {
           osm_element_type: place.osm_element_type,
           osm_id: place.osm_id,
           source: place.source,
-          organization_name: form.organization_name,
+          organization_name: form.organization_name.trim(),
           category: form.category,
           subcategory: form.subcategory || null,
-          physical_address: form.physical_address || null,
-          city: form.city || null,
-          state: form.state || null,
-          postal_code: form.postal_code || null,
+          physical_address: form.physical_address.trim(),
+          city: normalizeCity(form.city) || null,
+          state: form.state.trim() || null,
+          postal_code: form.postal_code.trim() || null,
           latitude: form.latitude,
           longitude: form.longitude,
-          phone: form.phone || null,
-          website: form.website || null,
-          representative_name: form.representative_name,
-          designation: form.designation,
-          official_email: form.official_email,
-          contact_phone: form.contact_phone,
+          phone: form.phone.trim() || null,
+          website: form.website.trim() || null,
+          representative_name: form.representative_name.trim(),
+          designation: form.designation.trim(),
+          official_email: form.official_email.trim(),
+          contact_phone: form.contact_phone.trim(),
+          supporting_evidence: form.supporting_evidence.trim() || null,
           authorization_declared: form.authorization_declared,
+          original_osm_metadata: {
+            name: place.name,
+            type: place.type,
+            subcategory: place.subcategory || null,
+            address: place.address || null,
+            city: place.city || place.locality || null,
+            state: place.state || null,
+            postal_code: place.postal_code || null,
+            latitude: place.latitude,
+            longitude: place.longitude,
+            phone: place.phone || null,
+            website: place.website || null,
+          },
         },
       });
     },
@@ -156,6 +203,8 @@ export function ClaimVenuePage() {
     );
   }
 
+  const subcatOptions = SUBCATEGORIES_BY_CATEGORY[form.category] || SUBCATEGORIES_BY_CATEGORY.OTHER;
+
   return (
     <div className="mx-auto max-w-3xl px-4 py-8 space-y-6">
       <div>
@@ -169,8 +218,8 @@ export function ClaimVenuePage() {
           </span>
         </div>
         <p className="mt-1 text-sm text-slate-600">
-          Verify the prefilled OpenStreetMap details below and submit your representative credentials. Claims remain{" "}
-          <strong>Pending Verification</strong> until approved by a QueueLess administrator.
+          Verify the prefilled OpenStreetMap details below and submit your official representative credentials. Claims remain{" "}
+          <strong>Pending Verification</strong> until manually reviewed and approved by a QueueLess platform administrator.
         </p>
       </div>
 
@@ -240,7 +289,15 @@ export function ClaimVenuePage() {
                 <select
                   id="claim-cat"
                   value={form.category}
-                  onChange={(e) => setForm({ ...form, category: e.target.value })}
+                  onChange={(e) => {
+                    const nextCat = e.target.value;
+                    const opts = SUBCATEGORIES_BY_CATEGORY[nextCat] || [];
+                    setForm({
+                      ...form,
+                      category: nextCat,
+                      subcategory: opts.includes(form.subcategory) ? form.subcategory : "",
+                    });
+                  }}
                   className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 text-sm"
                 >
                   <option value="HEALTHCARE">Healthcare</option>
@@ -255,25 +312,36 @@ export function ClaimVenuePage() {
                 <label htmlFor="claim-subcat" className="block text-xs font-medium text-slate-700">
                   Subcategory
                 </label>
-                <input
+                <select
                   id="claim-subcat"
                   value={form.subcategory}
-                  placeholder="Unavailable in OSM"
                   onChange={(e) => setForm({ ...form, subcategory: e.target.value })}
                   className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 text-sm"
-                />
+                >
+                  <option value="">Select subcategory</option>
+                  {subcatOptions.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                  {form.subcategory && !subcatOptions.includes(form.subcategory) && (
+                    <option value={form.subcategory}>{form.subcategory}</option>
+                  )}
+                </select>
               </div>
             </div>
           </div>
 
           <div>
             <label htmlFor="claim-addr" className="block text-xs font-medium text-slate-700">
-              Physical address
+              Physical address *
             </label>
             <input
               id="claim-addr"
+              required
+              minLength={8}
               value={form.physical_address}
-              placeholder="Unavailable in OpenStreetMap — enter full street address"
+              placeholder="Enter complete street address, building / locality"
               onChange={(e) => setForm({ ...form, physical_address: e.target.value })}
               className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
@@ -285,8 +353,9 @@ export function ClaimVenuePage() {
               <input
                 id="claim-city"
                 value={form.city}
-                placeholder="Unavailable in OSM"
+                placeholder="Unavailable in OSM — enter city"
                 onChange={(e) => setForm({ ...form, city: e.target.value })}
+                onBlur={(e) => setForm((prev) => ({ ...prev, city: normalizeCity(e.target.value) }))}
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
             </div>
@@ -295,7 +364,7 @@ export function ClaimVenuePage() {
               <input
                 id="claim-state"
                 value={form.state}
-                placeholder="Unavailable in OSM"
+                placeholder="Unavailable in OSM — enter state"
                 onChange={(e) => setForm({ ...form, state: e.target.value })}
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
@@ -305,7 +374,7 @@ export function ClaimVenuePage() {
               <input
                 id="claim-pin"
                 value={form.postal_code}
-                placeholder="Unavailable in OSM"
+                placeholder="Unavailable in OSM — enter PIN"
                 onChange={(e) => setForm({ ...form, postal_code: e.target.value })}
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
@@ -339,7 +408,7 @@ export function ClaimVenuePage() {
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="inline-flex items-center gap-1 font-medium text-slate-700">
-                <MapPin className="h-3.5 w-3.5 text-teal-700" /> Confirm establishment pin (drag to adjust if needed)
+                <MapPin className="h-3.5 w-3.5 text-teal-700" /> Confirm establishment pin (drag or click to adjust if needed)
               </span>
               <span className="font-mono text-slate-500">
                 {form.latitude.toFixed(6)}, {form.longitude.toFixed(6)}
@@ -360,6 +429,7 @@ export function ClaimVenuePage() {
               <input
                 id="rep-name"
                 required
+                minLength={2}
                 value={form.representative_name}
                 onChange={(e) => setForm({ ...form, representative_name: e.target.value })}
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
@@ -370,6 +440,7 @@ export function ClaimVenuePage() {
               <input
                 id="rep-role"
                 required
+                minLength={2}
                 placeholder="e.g. Clinic Administrator, Branch Manager"
                 value={form.designation}
                 onChange={(e) => setForm({ ...form, designation: e.target.value })}
@@ -377,15 +448,19 @@ export function ClaimVenuePage() {
               />
             </div>
             <div>
-              <label htmlFor="rep-email" className="block text-xs font-medium text-slate-700">Official email *</label>
+              <label htmlFor="rep-email" className="block text-xs font-medium text-slate-700">Official organization email *</label>
               <input
                 id="rep-email"
                 type="email"
                 required
+                placeholder="admin@your-organization.org"
                 value={form.official_email}
                 onChange={(e) => setForm({ ...form, official_email: e.target.value })}
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
+              <p className="mt-1 text-[11px] text-slate-500">
+                Enter your organization&apos;s official contact email (demo accounts cannot be used).
+              </p>
             </div>
             <div>
               <label htmlFor="rep-phone" className="block text-xs font-medium text-slate-700">Representative contact phone *</label>
@@ -401,6 +476,20 @@ export function ClaimVenuePage() {
             </div>
           </div>
 
+          <div>
+            <label htmlFor="rep-evidence" className="block text-xs font-medium text-slate-700">
+              Supporting verification details (recommended)
+            </label>
+            <textarea
+              id="rep-evidence"
+              rows={2}
+              placeholder="Official website directory link, registration number, or verification note for manual review"
+              value={form.supporting_evidence}
+              onChange={(e) => setForm({ ...form, supporting_evidence: e.target.value })}
+              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+
           <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
             <input
               type="checkbox"
@@ -411,7 +500,7 @@ export function ClaimVenuePage() {
             />
             <span>
               I declare that I am an authorized representative of <strong>{form.organization_name}</strong> and understand
-              that this venue will remain pending until verified by a QueueLess administrator.
+              that this declaration alone does not activate the venue — it will remain pending until manually verified by a QueueLess administrator.
             </span>
           </label>
         </div>
@@ -439,6 +528,9 @@ export function ClaimVenuePage() {
                     {c.category}
                     {c.subcategory ? ` · ${c.subcategory}` : ""} · {c.latitude.toFixed(4)}, {c.longitude.toFixed(4)}
                   </p>
+                  {c.review_notes && (
+                    <p className="mt-1 text-xs text-amber-800">Reviewer note: {c.review_notes}</p>
+                  )}
                 </div>
                 <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-700">
                   <Clock className="h-3 w-3" /> {c.status}
