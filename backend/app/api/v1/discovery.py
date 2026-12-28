@@ -282,6 +282,42 @@ def geocode_place(request: Request, q: str = Query(..., min_length=2, max_length
     return search_locations(q)
 
 
+class EnrichPlaceIn(BaseModel):
+    name: str | None = Field(None, max_length=180)
+    osm_id: str | None = Field(None, max_length=64)
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    osm_tags: dict[str, str] = Field(default_factory=dict)
+
+
+@router.post("/places/enrich")
+def enrich_place(body: EnrichPlaceIn, request: Request, db: DB):
+    """Enrich a selected establishment using its OWN coordinates (never customer coordinates)."""
+    from app.services.enrichment import enrich_establishment
+
+    rate_limit("enrich", client_ip(request), 20, 60)
+    verified_org = None
+    if body.osm_id:
+        org = db.scalar(
+            select(Organization).where(Organization.osm_id == body.osm_id, Organization.verification_status == "VERIFIED")
+        )
+        if org:
+            verified_org = {
+                "name": org.name,
+                "address": org.physical_address,
+                "locality": org.locality,
+                "contact_phone": org.contact_phone,
+                "website": org.website,
+            }
+    return enrich_establishment(
+        latitude=body.latitude,
+        longitude=body.longitude,
+        osm_tags=body.osm_tags,
+        verified_org=verified_org,
+        name=body.name,
+    )
+
+
 @router.post("/routing/preview")
 def route_preview(body: RoutePreviewIn, request: Request):
     """Public road-based route preview for discovery-only venues & pre-booking checks."""

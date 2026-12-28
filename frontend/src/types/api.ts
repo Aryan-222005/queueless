@@ -97,12 +97,15 @@ export interface DiscoveryPlace {
   venue_tier: "DISCOVERY_ONLY";
   source: "openstreetmap";
   name: string;
+  official_name?: string | null;
   type: string;
   subcategory: string | null;
   address: string | null;
   city: string | null;
+  district?: string | null;
   state: string | null;
   postal_code: string | null;
+  country?: string | null;
   locality: string | null;
   latitude: number;
   longitude: number;
@@ -110,6 +113,8 @@ export interface DiscoveryPlace {
   opening_hours: string | null;
   website: string | null;
   phone: string | null;
+  email?: string | null;
+  wikidata?: string | null;
   operator: string | null;
 }
 

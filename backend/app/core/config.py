@@ -39,8 +39,13 @@ class Settings(BaseSettings):
         "https://overpass-api.de/api/interpreter"
     )
     nominatim_url: str = "https://nominatim.openstreetmap.org"
+    wikidata_url: str = "https://www.wikidata.org/w/api.php"
     osm_user_agent: str = "QueueLess/1.0 (+https://github.com/Aryan-222005/queueless)"
     places_cache_seconds: int = 600
+
+    # Private verification document storage (never exposed as static files)
+    upload_dir: str = "/app/private_uploads"
+    max_upload_mb: int = 5
 
     rate_limit_enabled: bool = True
 

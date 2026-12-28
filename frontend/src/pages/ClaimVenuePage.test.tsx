@@ -65,7 +65,7 @@ describe("ClaimVenuePage metadata prefill and coordinate correctness", () => {
     );
   });
 
-  it("prefills Netra Kendra metadata, normalizes city, leaves official email blank, and uses establishment coordinates", () => {
+  it("prefills Netra Kendra metadata, hides technical OSM IDs/coords by default, and uses clean 3-stage UI", () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
@@ -82,12 +82,9 @@ describe("ClaimVenuePage metadata prefill and coordinate correctness", () => {
     expect(screen.getByDisplayValue("MG Road, Sanjay Place, Agra")).toBeInTheDocument();
     expect(screen.getByDisplayValue("Agra")).toBeInTheDocument();
     expect(screen.getByDisplayValue("282002")).toBeInTheDocument();
-    expect(screen.getByText(/27\.199123, 78\.006456/)).toBeInTheDocument();
+    // Technical metadata must be hidden from ordinary Claim Venue UI
+    expect(screen.queryByText(/OSM node\/99887766/)).not.toBeInTheDocument();
     expect(screen.queryByText(/27\.111111/)).not.toBeInTheDocument();
-    expect(screen.getByText(/OSM node\/99887766/)).toBeInTheDocument();
-    expect(screen.getByText(/Unavailable in OpenStreetMap/)).toBeInTheDocument();
-    // Official email must NOT be prefilled with customer's personal/demo email
-    const emailInput = screen.getByLabelText(/Official organization email/i) as HTMLInputElement;
-    expect(emailInput.value).toBe("");
+    expect(screen.getByText(/We've filled in the available establishment details/i)).toBeInTheDocument();
   });
 });

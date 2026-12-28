@@ -140,7 +140,12 @@ export function SuperAdminDashboard() {
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <h2 className="text-base font-semibold text-navy-900">{c.organization_name}</h2>
-                        <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-mono text-slate-600">
+                        {c.reference_number && (
+                          <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-mono text-slate-600">
+                            {c.reference_number}
+                          </span>
+                        )}
+                        <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-mono text-slate-500">
                           {c.osm_id}
                         </span>
                         <span
@@ -159,6 +164,7 @@ export function SuperAdminDashboard() {
                         {c.category}
                         {c.subcategory ? ` · ${c.subcategory}` : ""} · {c.physical_address || "No address"}
                         {c.city ? `, ${c.city}` : ""}
+                        {c.district ? `, ${c.district}` : ""}
                         {c.state ? `, ${c.state}` : ""}
                         {c.postal_code ? ` ${c.postal_code}` : ""}
                       </p>
@@ -177,9 +183,43 @@ export function SuperAdminDashboard() {
                       <span className="text-slate-500">Official contact:</span>{" "}
                       <strong>{c.official_email}</strong> · {c.contact_phone}
                     </div>
+                    {c.registration_number && (
+                      <div>
+                        <span className="text-slate-500">Registration #:</span> <strong>{c.registration_number}</strong>
+                      </div>
+                    )}
                     {c.supporting_evidence && (
                       <div className="sm:col-span-2">
-                        <span className="text-slate-500">Supporting evidence:</span> {c.supporting_evidence}
+                        <span className="text-slate-500">Verification notes:</span> {c.supporting_evidence}
+                      </div>
+                    )}
+                    {c.documents?.length > 0 && (
+                      <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
+                        <span className="text-slate-500">Private documents:</span>
+                        {c.documents.map((d: any) => (
+                          <button
+                            key={d.id}
+                            type="button"
+                            onClick={async () => {
+                              const token = (await import("../stores/auth")).useAuthStore.getState().accessToken;
+                              const res = await fetch(`/api/v1/claims/documents/${d.id}`, {
+                                headers: token ? { Authorization: `Bearer ${token}` } : {},
+                                credentials: "include",
+                              });
+                              if (!res.ok) return;
+                              const blob = await res.blob();
+                              const url = URL.createObjectURL(blob);
+                              const a = document.createElement("a");
+                              a.href = url;
+                              a.download = d.original_filename;
+                              a.click();
+                              URL.revokeObjectURL(url);
+                            }}
+                            className="rounded border border-teal-300 bg-teal-50 px-2 py-0.5 font-medium text-teal-800 hover:bg-teal-100"
+                          >
+                            {d.original_filename} ({Math.round(d.size_bytes / 1024)} KB)
+                          </button>
+                        ))}
                       </div>
                     )}
                     {c.review_notes && (
@@ -189,7 +229,7 @@ export function SuperAdminDashboard() {
                     )}
                   </div>
 
-                  {(c.status === "PENDING_VERIFICATION" || c.status === "CORRECTIONS_REQUESTED") && (
+                  {(c.status === "PENDING" || c.status === "UNDER_REVIEW" || c.status === "CORRECTIONS_REQUESTED") && (
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <input
                         placeholder="Optional review note / correction request…"

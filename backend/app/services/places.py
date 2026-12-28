@@ -191,28 +191,37 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
 
 
 def _extract_address(tags: dict[str, str]) -> dict[str, str | None]:
-    city = tags.get("addr:city") or tags.get("addr:town") or tags.get("addr:district") or None
+    city = tags.get("addr:city") or tags.get("addr:town") or None
+    district = tags.get("addr:district") or None
     state = tags.get("addr:state") or None
     postal_code = tags.get("addr:postcode") or None
-    locality = tags.get("addr:suburb") or tags.get("addr:neighbourhood") or city
+    country = tags.get("addr:country") or None
+    locality = tags.get("addr:suburb") or tags.get("addr:neighbourhood") or tags.get("addr:place") or city
     if tags.get("addr:full"):
         full = tags["addr:full"].strip()
     else:
         parts = [
             tags.get("addr:housenumber"),
             tags.get("addr:street"),
+            tags.get("addr:place"),
             tags.get("addr:suburb") or tags.get("addr:neighbourhood"),
             city,
+            district,
             state,
             postal_code,
         ]
         cleaned = [p.strip() for p in parts if p and p.strip()]
         full = ", ".join(dict.fromkeys(cleaned)) if cleaned else None
+        # Do not treat a city-only string as a full street address
+        if full and city and full.lower() == city.strip().lower():
+            full = None
     return {
         "address": full,
         "city": city.strip() if city else None,
+        "district": district.strip() if district else None,
         "state": state.strip() if state else None,
         "postal_code": postal_code.strip() if postal_code else None,
+        "country": country.strip() if country else None,
         "locality": locality.strip() if locality else None,
     }
 
@@ -348,12 +357,15 @@ def _parse_elements(
             "venue_tier": "DISCOVERY_ONLY",
             "source": "openstreetmap",
             "name": name,
+            "official_name": tags.get("official_name") or None,
             "type": cat,
             "subcategory": subcat,
             "address": addr_info["address"],
             "city": addr_info["city"],
+            "district": addr_info["district"],
             "state": addr_info["state"],
             "postal_code": addr_info["postal_code"],
+            "country": addr_info["country"],
             "locality": addr_info["locality"],
             "latitude": round(float(lat), 6),
             "longitude": round(float(lng), 6),
@@ -361,6 +373,8 @@ def _parse_elements(
             "opening_hours": tags.get("opening_hours") or None,
             "website": tags.get("website") or tags.get("contact:website") or None,
             "phone": tags.get("phone") or tags.get("contact:phone") or None,
+            "email": tags.get("email") or tags.get("contact:email") or None,
+            "wikidata": tags.get("wikidata") or None,
             "operator": tags.get("operator") or None,
         })
 
@@ -456,8 +470,11 @@ def reverse_geocode(lat: float, lng: float, *, fresh: bool = False) -> dict[str,
             "label": label,
             "locality": fine,
             "city": city,
+            "district": addr.get("state_district") or addr.get("county"),
             "state": state,
+            "postal_code": addr.get("postcode"),
             "country": addr.get("country"),
+            "address": addr,
             "display_name": data.get("display_name"),
             "latitude": lat,
             "longitude": lng,

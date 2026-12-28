@@ -36,7 +36,7 @@ def list_claims(user: CurrentUser, db: DB, status: str | None = Query(None)):
     if status:
         stmt = stmt.where(VenueClaim.status == status)
     rows = db.scalars(stmt.limit(100)).all()
-    return {"items": [serialize_claim(c) for c in rows]}
+    return {"items": [serialize_claim(c, db) for c in rows]}
 
 
 @router.post("/claims/{claim_id}/review")
@@ -45,7 +45,7 @@ def review_claim(claim_id: uuid.UUID, body: ReviewClaimIn, user: CurrentUser, db
     claim = db.scalar(select(VenueClaim).where(VenueClaim.id == claim_id).with_for_update())
     if not claim:
         raise NotFound("Venue claim not found.")
-    return serialize_claim(apply_claim_review(db, claim, user, body.decision, body.review_notes))
+    return serialize_claim(apply_claim_review(db, claim, user, body.decision, body.review_notes), db)
 
 
 @router.get("/organizations")
