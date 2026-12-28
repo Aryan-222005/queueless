@@ -123,3 +123,37 @@ def mark_read(user: CurrentUser, db: DB, ids: list[uuid.UUID] | None = None):
         stmt = stmt.where(Notification.id.in_(ids))
     db.execute(stmt.values(read_at=datetime.now(UTC)))
     db.commit()
+
+
+class DeleteNotificationsIn(BaseModel):
+    ids: list[uuid.UUID] = Field(min_length=1, max_length=200)
+
+
+@router.delete("/notifications/{notif_id}", status_code=204)
+def delete_notification(notif_id: uuid.UUID, user: CurrentUser, db: DB):
+    n = db.scalar(select(Notification).where(Notification.id == notif_id, Notification.user_id == user.id))
+    if not n:
+        raise NotFound("Notification not found.")
+    db.delete(n)
+    db.commit()
+
+
+@router.post("/notifications/delete-bulk")
+def delete_notifications_bulk(body: DeleteNotificationsIn, user: CurrentUser, db: DB):
+    from sqlalchemy import delete
+
+    res = db.execute(
+        delete(Notification).where(Notification.user_id == user.id, Notification.id.in_(body.ids))
+    )
+    db.commit()
+    return {"deleted": res.rowcount or 0}
+
+
+@router.delete("/notifications")
+def delete_all_notifications(user: CurrentUser, db: DB):
+    from sqlalchemy import delete
+
+    res = db.execute(delete(Notification).where(Notification.user_id == user.id))
+    db.commit()
+    return {"deleted": res.rowcount or 0}
+

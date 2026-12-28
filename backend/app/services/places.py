@@ -49,6 +49,8 @@ CATEGORY_FILTERS: dict[str, list[tuple[str, str]]] = {
         ("office", "energy_supplier"),
         ("office", "water_utility"),
         ("office", "utility"),
+        ("shop", "gas"),
+        ("office", "company"),
     ],
     "EDUCATION": [
         ("amenity", "university"),
@@ -63,6 +65,7 @@ CATEGORY_FILTERS: dict[str, list[tuple[str, str]]] = {
         ("shop", "computer"),
         ("shop", "car_repair"),
         ("shop", "motorcycle_repair"),
+        ("shop", "appliance"),
     ],
 }
 
@@ -98,6 +101,19 @@ UTILITY_INFRA_TOKENS = (
     "pump house", "water tank", "overhead tank", "oht ",
 )
 
+UTILITY_ELECTRICITY_TOKENS = (
+    "torrent power", "uppcl", "dakshinanchal", "dvvnl", "electricity", "electric supply",
+    "power corporation", "power office", "vidyut", "bijli",
+)
+UTILITY_WATER_TOKENS = (
+    "jal nigam", "jal sansthan", "jal kal", "jalkal", "water works office",
+    "water supply", "water board", "water department",
+)
+UTILITY_GAS_TOKENS = (
+    "green gas", "png", "city gas", "gas agency", "gas service", "indane",
+    "bharat gas", "hp gas", "lpg", "gas distributor",
+)
+
 
 def _norm_text(val: str | None) -> str:
     if not val:
@@ -127,7 +143,7 @@ def _is_private_courier(tags: dict[str, str], name: str) -> bool:
 
 
 def _should_exclude(tags: dict[str, str], name: str = "") -> bool:
-    """Exclude grounds, playgrounds, sports pitches, utility infrastructure, and locality records."""
+    """Exclude grounds, playgrounds, sports pitches, utility infrastructure, fuel stations, and locality records."""
     if tags.get("place") in EXCLUDED_PLACE:
         return True
     if tags.get("boundary"):
@@ -135,6 +151,8 @@ def _should_exclude(tags: dict[str, str], name: str = "") -> bool:
     if tags.get("leisure") in EXCLUDED_LEISURE or tags.get("sport"):
         return True
     if tags.get("landuse") in EXCLUDED_LANDUSE and not tags.get("building"):
+        return True
+    if (tags.get("amenity") or "").lower() == "fuel":
         return True
     if (tags.get("power") or "").lower() in EXCLUDED_POWER:
         return True
@@ -165,7 +183,7 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
     shop = (tags.get("shop") or "").lower()
     government = (tags.get("government") or "").lower()
     utility = (tags.get("utility") or "").lower()
-    low_name = name.lower()
+    low_name = f"{name} {tags.get('operator') or ''} {tags.get('brand') or ''}".lower()
 
     # --- HEALTHCARE (check specific subcategories before generic hospital/clinic) ---
     is_pharmacy_store = any(
@@ -194,12 +212,20 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
         return "BANK", None
 
     # --- UTILITIES (public-facing customer service centres only) ---
-    if office in ("energy_supplier", "water_utility", "utility"):
-        if office == "water_utility" or "water" in utility or "jal" in low_name:
+    if office in ("energy_supplier", "water_utility", "utility") or shop == "gas":
+        if office == "water_utility" or "water" in utility or any(t in low_name for t in UTILITY_WATER_TOKENS):
             return "UTILITIES", "Water supply customer service centres"
-        if "gas" in utility or "green gas" in low_name or "indane" in low_name or "bharat gas" in low_name:
+        if shop == "gas" or "gas" in utility or any(t in low_name for t in UTILITY_GAS_TOKENS):
             return "UTILITIES", "Gas distribution customer service centres"
         return "UTILITIES", "Electricity customer service centres"
+    if office == "company":
+        if any(t in low_name for t in UTILITY_WATER_TOKENS):
+            return "UTILITIES", "Water supply customer service centres"
+        if any(t in low_name for t in UTILITY_GAS_TOKENS):
+            return "UTILITIES", "Gas distribution customer service centres"
+        if any(t in low_name for t in UTILITY_ELECTRICITY_TOKENS):
+            return "UTILITIES", "Electricity customer service centres"
+        return None, None
 
     # --- EDUCATION ---
     if office == "educational_institution":
@@ -221,6 +247,10 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
     if amenity == "townhall" or government in ("municipality", "local_authority", "city"):
         return "GOVERNMENT", "Municipal offices"
     if office == "government":
+        if any(t in low_name for t in UTILITY_WATER_TOKENS):
+            return "UTILITIES", "Water supply customer service centres"
+        if any(t in low_name for t in UTILITY_ELECTRICITY_TOKENS):
+            return "UTILITIES", "Electricity customer service centres"
         if "rto" in low_name or "transport" in low_name:
             return "GOVERNMENT", "RTO offices"
         if "aadhaar" in low_name or "aadhar" in low_name or "uidai" in low_name:
@@ -229,8 +259,6 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
             return "GOVERNMENT", "Passport service centres"
         if "tehsil" in low_name:
             return "GOVERNMENT", "Tehsil offices"
-        if government in ("public_service", "register_office", "citizen"):
-            return "GOVERNMENT", "Citizen service centres"
         return "GOVERNMENT", "Citizen service centres"
 
     # --- SERVICE CENTRES ---
@@ -240,7 +268,7 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
         return "SERVICE_CENTRE", "Mobile repair centres"
     if shop in ("car_repair", "motorcycle_repair"):
         return "SERVICE_CENTRE", "Automobile service centres"
-    if shop in ("electronics", "computer"):
+    if shop in ("electronics", "computer", "appliance"):
         return "SERVICE_CENTRE", "Electronics service centres"
     if office in ("repair", "service"):
         return "SERVICE_CENTRE", "Authorized product repair centres"

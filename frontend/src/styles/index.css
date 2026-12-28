@@ -25,3 +25,51 @@
   z-index: 0;
   font-family: inherit;
 }
+
+/* Global Dark Theme (preserves teal branding, maps, and high-contrast QR codes) */
+html.dark body,
+html.dark .bg-canvas {
+  background-color: #0b1120;
+  color: #e2e8f0;
+}
+html.dark header,
+html.dark nav[aria-label="Mobile navigation"],
+html.dark .bg-white,
+html.dark .bg-white\/95 {
+  background-color: #111827 !important;
+  color: #e2e8f0;
+}
+html.dark .bg-slate-50 {
+  background-color: #0f172a !important;
+}
+html.dark .border-slate-200,
+html.dark .border-slate-100,
+html.dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #1e293b !important;
+}
+html.dark .text-navy-900,
+html.dark .text-slate-900,
+html.dark .text-slate-800 {
+  color: #f1f5f9 !important;
+}
+html.dark .text-slate-700,
+html.dark .text-slate-600 {
+  color: #cbd5e1 !important;
+}
+html.dark .text-slate-500,
+html.dark .text-slate-400 {
+  color: #94a3b8 !important;
+}
+html.dark input,
+html.dark select,
+html.dark textarea {
+  background-color: #0f172a;
+  color: #f1f5f9;
+  border-color: #334155;
+}
+/* Never invert QR code panels */
+html.dark .qr-high-contrast {
+  background-color: #ffffff !important;
+  color: #0f172a !important;
+}
+
