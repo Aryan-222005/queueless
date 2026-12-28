@@ -84,6 +84,10 @@ class ServiceIn(BaseModel):
     status: Literal["ACTIVE", "INACTIVE", "ARCHIVED"] = "ACTIVE"
     # queue settings (one queue per service in this MVP)
     maximum_capacity: int = Field(100, ge=1, le=2000)
+    daily_limit: int | None = Field(None, ge=1, le=5000)
+    auto_reopen_enabled: bool = True
+    reopen_threshold: int | None = Field(None, ge=0, le=1999)
+    booking_paused: bool = False
     default_service_duration: int = Field(8, ge=1, le=240)
     check_in_buffer: int = Field(5, ge=0, le=60)
     no_show_grace_period: int = Field(5, ge=0, le=60)
@@ -333,21 +337,41 @@ def delete_department(org_id: uuid.UUID, dept_id: uuid.UUID, user: CurrentUser, 
 # ---------- services + queues ----------
 def _service_out(s: Service, q: Queue, d: Department) -> dict:
     cfg = q.priority_configuration or {}
+    bp = queue_engine.get_booking_policy(q)
     return {"id": str(s.id), "department_id": str(d.id), "department": d.name, "name": s.name, "service_code": s.service_code,
             "description": s.description, "service_configuration": s.service_configuration, "status": s.status,
             "queue": {"id": str(q.id), "name": q.name, "status": q.status, "token_prefix": q.token_prefix,
-                      "maximum_capacity": q.maximum_capacity, "default_service_duration": q.default_service_duration,
+                      "maximum_capacity": q.maximum_capacity, "daily_limit": bp["daily_limit"],
+                      "auto_reopen_enabled": bp["auto_reopen_enabled"], "reopen_threshold": bp["reopen_threshold"],
+                      "booking_paused": bp["booking_paused"], "booking_pause_reason": bp["booking_pause_reason"],
+                      "default_service_duration": q.default_service_duration,
                       "check_in_buffer": q.check_in_buffer, "no_show_grace_period": q.no_show_grace_period,
                       "requires_check_in": q.requires_check_in, "priority_enabled": bool(cfg.get("enabled")),
                       "priority_categories": cfg.get("categories", []), "priority_max_consecutive": cfg.get("max_consecutive", 2)}}
 
 
 def _apply_queue(q: Queue, body: ServiceIn) -> None:
+    if body.reopen_threshold is not None and body.reopen_threshold >= body.maximum_capacity:
+        raise Conflict("Reopen threshold must be less than maximum active capacity.", code="invalid_threshold")
+    prev_bp = queue_engine.get_booking_policy(q)
+    pause_reason = "manual_pause" if body.booking_paused else (
+        None if prev_bp["booking_pause_reason"] == "manual_pause" else prev_bp["booking_pause_reason"]
+    )
     q.maximum_capacity, q.default_service_duration = body.maximum_capacity, body.default_service_duration
     q.check_in_buffer, q.no_show_grace_period = body.check_in_buffer, body.no_show_grace_period
     q.requires_check_in = body.requires_check_in
-    q.priority_configuration = {"enabled": body.priority_enabled, "categories": body.priority_categories,
-                                "max_consecutive": body.priority_max_consecutive}
+    q.priority_configuration = {
+        "enabled": body.priority_enabled,
+        "categories": body.priority_categories,
+        "max_consecutive": body.priority_max_consecutive,
+        "booking_policy": {
+            "daily_limit": body.daily_limit,
+            "auto_reopen_enabled": body.auto_reopen_enabled,
+            "reopen_threshold": body.reopen_threshold if body.reopen_threshold is not None else max(body.maximum_capacity - 1, 0),
+            "booking_paused": body.booking_paused or (pause_reason is not None),
+            "booking_pause_reason": pause_reason,
+        },
+    }
 
 
 @router.get("/orgs/{org_id}/services")

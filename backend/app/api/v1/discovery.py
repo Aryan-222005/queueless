@@ -34,7 +34,7 @@ class RoutePreviewIn(BaseModel):
 
 class RegisterOrgIn(BaseModel):
     name: str = Field(min_length=2, max_length=160)
-    organization_type: Literal["HOSPITAL", "BANK", "UNIVERSITY", "GOVERNMENT", "OFFICE", "OTHER"]
+    organization_type: Literal["HEALTHCARE", "HOSPITAL", "BANK", "GOVERNMENT", "UTILITIES", "EDUCATION", "UNIVERSITY", "SERVICE_CENTRE", "OFFICE", "OTHER"]
     description: str | None = Field(None, max_length=800)
     physical_address: str = Field(min_length=5, max_length=300)
     locality: str | None = Field(None, max_length=120)

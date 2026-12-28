@@ -88,12 +88,12 @@ export function RegisterOrgPage() {
             <label className="block text-xs font-medium text-slate-700">Category *</label>
             <select value={form.organization_type} onChange={(e) => setForm({ ...form, organization_type: e.target.value })}
               className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
-              <option value="HOSPITAL">Hospital / Clinic</option>
-              <option value="BANK">Bank / Branch</option>
-              <option value="UNIVERSITY">University / College</option>
-              <option value="GOVERNMENT">Government Office</option>
-              <option value="OFFICE">Office / Service Centre</option>
-              <option value="OTHER">Other</option>
+              <option value="HEALTHCARE">Healthcare</option>
+              <option value="BANK">Banking</option>
+              <option value="GOVERNMENT">Government & Public Services</option>
+              <option value="UTILITIES">Utilities Customer Service</option>
+              <option value="EDUCATION">Education</option>
+              <option value="SERVICE_CENTRE">Service Centre</option>
             </select>
           </div>
         </div>

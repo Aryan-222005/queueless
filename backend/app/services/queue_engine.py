@@ -73,6 +73,100 @@ def _public(token: Token) -> dict:
     return {"token_id": str(token.id), "token_number": token.token_number, "status": token.status}
 
 
+# ---------------------------------------------------------------- booking policy helpers
+def get_booking_policy(queue: Queue) -> dict:
+    """Read configurable booking policy from existing Queue.priority_configuration JSON (zero DB migration)."""
+    cfg = queue.priority_configuration or {}
+    raw = cfg.get("booking_policy") or {}
+    raw_daily = raw.get("daily_limit")
+    daily_limit = int(raw_daily) if raw_daily is not None else None
+    raw_thresh = raw.get("reopen_threshold")
+    if raw_thresh is not None:
+        reopen_threshold = min(max(int(raw_thresh), 0), max(queue.maximum_capacity - 1, 0))
+    else:
+        reopen_threshold = max(queue.maximum_capacity - 1, 0)
+    return {
+        "daily_limit": daily_limit,
+        "auto_reopen_enabled": bool(raw.get("auto_reopen_enabled", True)),
+        "reopen_threshold": reopen_threshold,
+        "booking_paused": bool(raw.get("booking_paused", False)),
+        "booking_pause_reason": raw.get("booking_pause_reason"),
+    }
+
+
+def update_booking_policy(queue: Queue, **updates) -> dict:
+    """Mutate a fresh copy of priority_configuration so SQLAlchemy persists JSON changes."""
+    cfg = dict(queue.priority_configuration or {})
+    policy = dict(get_booking_policy(queue))
+    policy.update(updates)
+    cfg["booking_policy"] = policy
+    queue.priority_configuration = cfg
+    return policy
+
+
+def _counts_for_day(db: Session, queue_id: uuid.UUID, sd) -> tuple[int, int]:
+    """Return (active_count, daily_issued_count) for the queue's local service date."""
+    active = db.scalar(
+        select(text("count(*)")).select_from(Token)
+        .where(Token.queue_id == queue_id, Token.service_date == sd, Token.status.in_(ACTIVE_TOKEN_STATES))
+    ) or 0
+    issued = db.scalar(
+        select(text("count(*)")).select_from(Token)
+        .where(Token.queue_id == queue_id, Token.service_date == sd)
+    ) or 0
+    return int(active), int(issued)
+
+
+def check_booking_allowed(db: Session, queue: Queue, sd) -> tuple[int, int, dict]:
+    """Enforce queue status, manual pause, daily limit, and active capacity under lock."""
+    policy = get_booking_policy(queue)
+    if queue.status != "OPEN":
+        raise Conflict(f"This queue is {queue.status.lower()} and not accepting new tokens.", code="queue_unavailable")
+    if policy["booking_paused"] and policy["booking_pause_reason"] in ("manual_pause", "manual_close"):
+        raise Conflict("New token bookings are currently paused by the desk.", code="booking_paused")
+    active, issued = _counts_for_day(db, queue.id, sd)
+    if policy["daily_limit"] is not None and issued >= policy["daily_limit"]:
+        if not policy["booking_paused"] or policy["booking_pause_reason"] != "daily_limit":
+            update_booking_policy(queue, booking_paused=True, booking_pause_reason="daily_limit")
+        raise Conflict("Today's token limit has been reached. Bookings reopen tomorrow.", code="daily_limit_reached")
+    if active >= queue.maximum_capacity:
+        if not policy["booking_paused"] or policy["booking_pause_reason"] != "capacity_reached":
+            update_booking_policy(queue, booking_paused=True, booking_pause_reason="capacity_reached")
+        raise Conflict("This queue is full for now. New bookings will reopen automatically when space frees up.", code="queue_full")
+    if policy["booking_paused"] and policy["booking_pause_reason"] == "capacity_reached":
+        # Stay paused until active count drops to or below reopen_threshold
+        if active > policy["reopen_threshold"]:
+            raise Conflict("This queue is temporarily paused at capacity. Bookings reopen when active tokens drop.", code="queue_full")
+    return active, issued, policy
+
+
+def mark_capacity_after_issue(queue: Queue, active_after: int, issued_after: int, policy: dict) -> None:
+    """Auto-pause new bookings (without stopping staff service) when hitting daily limit or active capacity."""
+    if policy["daily_limit"] is not None and issued_after >= policy["daily_limit"]:
+        update_booking_policy(queue, booking_paused=True, booking_pause_reason="daily_limit")
+    elif active_after >= queue.maximum_capacity:
+        update_booking_policy(queue, booking_paused=True, booking_pause_reason="capacity_reached")
+
+
+def maybe_auto_reopen_queue(db: Session, queue: Queue, tz: str) -> bool:
+    """Auto-reopen bookings only if paused by capacity_reached and threshold is met."""
+    policy = get_booking_policy(queue)
+    if not policy["booking_paused"] or policy["booking_pause_reason"] != "capacity_reached":
+        return False
+    if not policy["auto_reopen_enabled"] or queue.status != "OPEN":
+        return False
+    sd = local_service_date(tz)
+    active, issued = _counts_for_day(db, queue.id, sd)
+    if policy["daily_limit"] is not None and issued >= policy["daily_limit"]:
+        update_booking_policy(queue, booking_paused=True, booking_pause_reason="daily_limit")
+        return False
+    if active <= policy["reopen_threshold"]:
+        update_booking_policy(queue, booking_paused=False, booking_pause_reason=None)
+        emit_queue_event(db, queue.id, "queue.reopened", {"booking_available": True, "active_tokens": active})
+        return True
+    return False
+
+
 # ---------------------------------------------------------------- customer
 def join_queue(db: Session, user: User, queue_id: uuid.UUID, idempotency_key: str | None) -> Token:
     if idempotency_key:
@@ -95,8 +189,6 @@ def join_queue(db: Session, user: User, queue_id: uuid.UUID, idempotency_key: st
     _, org = _queue_context(db, queue_id)
     if org.status != "ACTIVE" or org.verification_status != "VERIFIED":
         raise Conflict("This organization is not yet verified to accept live bookings.", code="org_inactive")
-    if queue.status != "OPEN":
-        raise Conflict(f"This queue is {queue.status.lower()} and not accepting new tokens.", code="queue_unavailable")
 
     sd = local_service_date(org.timezone)
     existing = db.scalar(
@@ -106,12 +198,7 @@ def join_queue(db: Session, user: User, queue_id: uuid.UUID, idempotency_key: st
         raise Conflict("You already hold an active token in this queue.", code="already_in_queue",
                        details={"token_id": str(existing.id), "token_number": existing.token_number})
 
-    active = db.scalar(
-        select(text("count(*)")).select_from(Token)
-        .where(Token.queue_id == queue.id, Token.service_date == sd, Token.status.in_(ACTIVE_TOKEN_STATES))
-    )
-    if active >= queue.maximum_capacity:
-        raise Conflict("This queue is full for now. Please try again later.", code="queue_full")
+    active, issued, policy = check_booking_allowed(db, queue, sd)
 
     seq = db.execute(
         text(
@@ -128,6 +215,7 @@ def join_queue(db: Session, user: User, queue_id: uuid.UUID, idempotency_key: st
         sequence_number=seq, service_date=sd, status="WAITING", queue_position_key=now, created_at=now,
     )
     db.add(token)
+    mark_capacity_after_issue(queue, active + 1, issued + 1, policy)
     _record(db, token, None, user.id, source="remote_join")
     if idempotency_key:
         db.add(IdempotencyRecord(user_id=user.id, key=idempotency_key, endpoint="join_queue", resource_id=token.id))
@@ -155,10 +243,13 @@ def cancel_token(db: Session, user: User, token_id: uuid.UUID) -> Token:
         raise NotFound("Token not found.")
     if token.status == "CANCELLED":
         return token
+    queue, org = _queue_context(db, token.queue_id)
     previous = apply_transition(token, "CANCELLED")
     _record(db, token, previous, user.id, by="customer")
     emit_queue_event(db, token.queue_id, "token.cancelled", _public(token))
     emit_user_event(db, user.id, "token.updated", _public(token))
+    db.flush()
+    maybe_auto_reopen_queue(db, queue, org.timezone)
     after_commit(db, lambda: queue_index.remove(token))
     db.commit()
     return token
@@ -270,11 +361,16 @@ def staff_transition(db: Session, staff: User, token_id: uuid.UUID, target: str)
     _record(db, token, previous, staff.id)
     kind = {"CHECKED_IN": "token.checked_in", "SERVING": "token.serving", "COMPLETED": "token.completed"}[target]
     if target == "COMPLETED":
-        notify(db, token.user_id, "SERVICE_COMPLETED", f"{token.token_number} completed",
-               "Thanks for using QueueLess.", link="/history", dedupe_key=f"completed:{token.id}")
+        if token.user_id:
+            notify(db, token.user_id, "SERVICE_COMPLETED", f"{token.token_number} completed",
+                   "Thanks for using QueueLess.", link="/history", dedupe_key=f"completed:{token.id}")
         audit(db, staff.id, org.id, "token.completed", "token", token.id)
     emit_queue_event(db, queue.id, kind, _public(token))
-    emit_user_event(db, token.user_id, "token.updated", _public(token))
+    if token.user_id:
+        emit_user_event(db, token.user_id, "token.updated", _public(token))
+    if target == "COMPLETED":
+        db.flush()
+        maybe_auto_reopen_queue(db, queue, org.timezone)
     db.commit()
     return token
 
@@ -301,11 +397,15 @@ def mark_no_show(db: Session, actor: User | None, token_id: uuid.UUID, *, enforc
                        details={"deadline": deadline.isoformat()})
     previous = apply_transition(token, "NO_SHOW")
     _record(db, token, previous, actor.id if actor else None, auto=actor is None)
-    notify(db, token.user_id, "TOKEN_NO_SHOW", f"{token.token_number} marked as no-show",
-           "You were not present when called. Ask the desk if you can be recalled.", link=f"/token/{token.id}",
-           dedupe_key=f"noshow:{token.id}:{token.recall_count}")
+    if token.user_id:
+        notify(db, token.user_id, "TOKEN_NO_SHOW", f"{token.token_number} marked as no-show",
+               "You were not present when called. Ask the desk if you can be recalled.", link=f"/token/{token.id}",
+               dedupe_key=f"noshow:{token.id}:{token.recall_count}")
     emit_queue_event(db, queue.id, "token.no_show", _public(token))
-    emit_user_event(db, token.user_id, "token.updated", _public(token))
+    if token.user_id:
+        emit_user_event(db, token.user_id, "token.updated", _public(token))
+    db.flush()
+    maybe_auto_reopen_queue(db, queue, org.timezone)
     db.commit()
     return token
 

@@ -21,10 +21,12 @@ const CLAIM_DRAFT_KEY = "queueless_pending_claim_place";
 
 const SUBCATEGORIES_BY_CATEGORY: Record<string, string[]> = {
   HEALTHCARE: ["Hospitals", "Clinics", "Diagnostic centres", "Dental clinics", "Eye care centres", "Pharmacies"],
-  BANK: ["Bank branches", "Cooperative banks", "Microfinance & NBFC"],
-  EDUCATION: ["Universities", "Colleges", "Schools", "Administrative offices"],
-  GOVERNMENT: ["Government offices", "Courts", "Public post offices", "Municipal offices", "Citizen service centres"],
-  OFFICE: ["Corporate offices", "Customer service centres", "Professional offices"],
+  BANK: ["Public sector banks", "Private sector banks", "Cooperative banks", "Financial service branches"],
+  GOVERNMENT: ["RTO offices", "Aadhaar service centres", "Passport service centres", "Municipal offices", "Tehsil offices", "Citizen service centres"],
+  UTILITIES: ["Electricity customer service centres", "Water supply customer service centres", "Gas distribution customer service centres"],
+  EDUCATION: ["Universities", "Colleges", "Admission centres", "Educational administrative offices"],
+  SERVICE_CENTRE: ["Telecom service centres", "Mobile repair centres", "Electronics service centres", "Automobile service centres", "Authorized product repair centres"],
+  OFFICE: ["Service centres", "Customer support desks"],
   OTHER: ["Service centre", "Other"],
 };
 
@@ -32,7 +34,9 @@ const DESIGNATIONS_BY_CATEGORY: Record<string, string[]> = {
   HEALTHCARE: ["Hospital Administrator", "Medical Superintendent", "Doctor / Owner", "Clinic Manager", "Laboratory Manager", "Authorized Representative", "Other"],
   BANK: ["Branch Manager", "Assistant Branch Manager", "Operations Manager", "Authorized Representative", "Other"],
   GOVERNMENT: ["Department Head", "Administrative Officer", "Authorized Officer", "Other"],
+  UTILITIES: ["Centre Manager", "Customer Service Officer", "Operations Head", "Authorized Representative", "Other"],
   EDUCATION: ["Principal", "Registrar", "Administrative Officer", "Admissions Officer", "Authorized Representative", "Other"],
+  SERVICE_CENTRE: ["Service Centre Manager", "Store Manager", "Operations Head", "Authorized Representative", "Other"],
   OFFICE: ["Office Manager", "Operations Head", "Authorized Representative", "Other"],
   OTHER: ["Authorized Representative", "Manager", "Owner", "Other"],
 };
@@ -437,11 +441,11 @@ export function ClaimVenuePage() {
                     className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-2 text-sm"
                   >
                     <option value="HEALTHCARE">Healthcare</option>
-                    <option value="BANK">Banks</option>
-                    <option value="EDUCATION">Education</option>
+                    <option value="BANK">Banking</option>
                     <option value="GOVERNMENT">Government</option>
-                    <option value="OFFICE">Offices</option>
-                    <option value="OTHER">Other</option>
+                    <option value="UTILITIES">Utilities</option>
+                    <option value="EDUCATION">Education</option>
+                    <option value="SERVICE_CENTRE">Service Centres</option>
                   </select>
                 </div>
                 <div>

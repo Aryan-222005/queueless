@@ -28,13 +28,13 @@ class TestCategorizationRegressions:
     def test_dhl_excluded_from_government(self):
         cat, sub = classify_osm_tags({"amenity": "post_office", "brand": "DHL", "name": "DHL Express"}, "DHL Express")
         assert cat != "GOVERNMENT"
-        assert cat == "OFFICE"
+        assert cat is None
 
         cat_pub, sub_pub = classify_osm_tags(
             {"amenity": "post_office", "operator": "India Post", "name": "Agra Head Post Office"},
             "Agra Head Post Office",
         )
-        assert (cat_pub, sub_pub) == ("GOVERNMENT", "Public post offices")
+        assert (cat_pub, sub_pub) == ("GOVERNMENT", "Citizen service centres")
 
     def test_ambiguous_locality_node_excluded(self):
         cat, sub = classify_osm_tags({"place": "suburb", "office": "government", "name": "Civil Lines"}, "Civil Lines")
@@ -58,7 +58,7 @@ class TestDeduplicationRegressions:
                 "lon": 78.0120,
                 "tags": {
                     "name": "Respo Products",
-                    "office": "company",
+                    "office": "telecommunication",
                     "addr:street": "MG Road",
                     "addr:city": "Agra",
                     "phone": "+91-562-1234567",
@@ -70,7 +70,7 @@ class TestDeduplicationRegressions:
                 "center": {"lat": 27.1852, "lon": 78.0121},  # ~24m away
                 "tags": {
                     "name": "Respo Products",
-                    "office": "company",
+                    "office": "telecommunication",
                     "addr:street": "MG Road",
                     "addr:city": "Agra",
                     "addr:postcode": "282002",

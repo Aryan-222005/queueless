@@ -1,4 +1,4 @@
-import { Briefcase, Building2, GraduationCap, Landmark, Stethoscope, Store } from "lucide-react";
+import { Briefcase, Building2, GraduationCap, Landmark, Stethoscope, Store, Wrench, Zap } from "lucide-react";
 
 export function BrandMark({ compact = false }: { compact?: boolean }) {
   return (
@@ -25,11 +25,15 @@ export function IndustryIcon({ type, className = "h-4 w-4" }: { type: string; cl
       return <Stethoscope className={className} aria-hidden="true" />;
     case "BANK":
       return <Landmark className={className} aria-hidden="true" />;
+    case "GOVERNMENT":
+      return <Building2 className={className} aria-hidden="true" />;
+    case "UTILITIES":
+      return <Zap className={className} aria-hidden="true" />;
     case "EDUCATION":
     case "UNIVERSITY":
       return <GraduationCap className={className} aria-hidden="true" />;
-    case "GOVERNMENT":
-      return <Building2 className={className} aria-hidden="true" />;
+    case "SERVICE_CENTRE":
+      return <Wrench className={className} aria-hidden="true" />;
     case "OFFICE":
       return <Briefcase className={className} aria-hidden="true" />;
     default:

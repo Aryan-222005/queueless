@@ -1,18 +1,33 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { AlertTriangle, Archive, Download, Pencil, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
+import { AlertTriangle, Archive, Download, MapPin, Pencil, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
+import L from "leaflet";
 import { api, ApiError } from "../services/api";
 
 type Tab = "overview" | "departments" | "services" | "counters" | "staff" | "analytics" | "audit" | "settings";
+
+const PIN_ICON = L.divIcon({
+  className: "",
+  html: `<div style="width:28px;height:28px;display:flex;align-items:center;justify-content:center;filter:drop-shadow(0 2px 4px rgba(15,23,42,0.45));">
+    <svg viewBox="0 0 24 24" width="28" height="28" fill="#0F172A" stroke="#14B8A6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path>
+      <circle cx="12" cy="10" r="3" fill="#ffffff" stroke="none"></circle>
+    </svg>
+  </div>`,
+  iconSize: [28, 28],
+  iconAnchor: [14, 28],
+});
 
 const ORG_META: Record<string, { deptPh: string; deptCodePh: string; svcCodePh: string; counterPh: string; customerTerm: string; notice?: string }> = {
   HEALTHCARE: { deptPh: "e.g. General Medicine, Cardiology", deptCodePh: "OPD", svcCodePh: "OPD", counterPh: "e.g. Room 4", customerTerm: "Patients", notice: "Emergency cases must follow authorized clinical triage rather than remote FIFO queues." },
   HOSPITAL: { deptPh: "e.g. General Medicine, Cardiology", deptCodePh: "OPD", svcCodePh: "OPD", counterPh: "e.g. Room 4", customerTerm: "Patients", notice: "Emergency cases must follow authorized clinical triage rather than remote FIFO queues." },
   BANK: { deptPh: "e.g. Teller Operations, Account Services", deptCodePh: "TEL", svcCodePh: "KYC", counterPh: "e.g. Desk 3", customerTerm: "Customers", notice: "Do not collect account numbers, PINs, or banking passwords in queue forms." },
+  GOVERNMENT: { deptPh: "e.g. Citizen Services, Revenue", deptCodePh: "CIT", svcCodePh: "CRT", counterPh: "e.g. Window 1", customerTerm: "Citizens" },
+  UTILITIES: { deptPh: "e.g. Billing Desk, New Connections", deptCodePh: "BIL", svcCodePh: "PWR", counterPh: "e.g. Counter 2", customerTerm: "Consumers", notice: "Public customer service centres only. Do not list substations or power infrastructure." },
   EDUCATION: { deptPh: "e.g. Admissions, Registrar Office", deptCodePh: "ADM", svcCodePh: "FEE", counterPh: "e.g. Window 2", customerTerm: "Students" },
   UNIVERSITY: { deptPh: "e.g. Admissions, Registrar Office", deptCodePh: "ADM", svcCodePh: "FEE", counterPh: "e.g. Window 2", customerTerm: "Students" },
-  GOVERNMENT: { deptPh: "e.g. Citizen Services, Revenue", deptCodePh: "CIT", svcCodePh: "CRT", counterPh: "e.g. Window 1", customerTerm: "Citizens" },
+  SERVICE_CENTRE: { deptPh: "e.g. Repair Intake, Warranty Desk", deptCodePh: "REP", svcCodePh: "WRN", counterPh: "e.g. Desk 2", customerTerm: "Customers" },
   OFFICE: { deptPh: "e.g. Reception, Customer Support", deptCodePh: "REC", svcCodePh: "SUP", counterPh: "e.g. Desk 1", customerTerm: "Visitors" },
 };
 
@@ -35,6 +50,17 @@ const TEMPLATES_BY_TYPE: Record<string, Array<{ name: string; code: string; dura
     { name: "Account Opening", code: "ACC", duration: 15, buffer: 5 },
     { name: "Loan Enquiries", code: "LON", duration: 12, buffer: 5 },
   ],
+  GOVERNMENT: [
+    { name: "Certificate Collection", code: "CRT", duration: 5, buffer: 5 },
+    { name: "Document Submission", code: "SUB", duration: 10, buffer: 5 },
+    { name: "Citizen Services Desk", code: "CIT", duration: 8, buffer: 5 },
+  ],
+  UTILITIES: [
+    { name: "Bill Payment", code: "BIL", duration: 4, buffer: 5 },
+    { name: "Billing & Meter Complaints", code: "CMP", duration: 10, buffer: 5 },
+    { name: "New Connection / Load Change", code: "CON", duration: 15, buffer: 5 },
+    { name: "Name Transfer & Support", code: "SUP", duration: 8, buffer: 5 },
+  ],
   UNIVERSITY: [
     { name: "Admissions Desk", code: "ADM", duration: 10, buffer: 5 },
     { name: "Fee Payment & Accounts", code: "FEE", duration: 6, buffer: 5 },
@@ -45,10 +71,11 @@ const TEMPLATES_BY_TYPE: Record<string, Array<{ name: string; code: string; dura
     { name: "Fee Payment & Accounts", code: "FEE", duration: 6, buffer: 5 },
     { name: "Document Verification", code: "DOC", duration: 8, buffer: 5 },
   ],
-  GOVERNMENT: [
-    { name: "Certificate Collection", code: "CRT", duration: 5, buffer: 5 },
-    { name: "Document Submission", code: "SUB", duration: 10, buffer: 5 },
-    { name: "Citizen Services Desk", code: "CIT", duration: 8, buffer: 5 },
+  SERVICE_CENTRE: [
+    { name: "Device Repair Submission", code: "REP", duration: 10, buffer: 5 },
+    { name: "Device Collection", code: "COL", duration: 5, buffer: 3 },
+    { name: "Warranty Claims", code: "WRN", duration: 12, buffer: 5 },
+    { name: "Technical Support", code: "SUP", duration: 8, buffer: 5 },
   ],
   OFFICE: [
     { name: "Visitor Reception", code: "REC", duration: 5, buffer: 3 },
@@ -81,7 +108,9 @@ export function AdminDashboard() {
   const [editingDeptId, setEditingDeptId] = useState<string | null>(null);
   const [deptForm, setDeptForm] = useState({ name: "", department_code: "", location_note: "" });
   const [svcForm, setSvcForm] = useState({
-    department_id: "", name: "", service_code: "", default_service_duration: 8, maximum_capacity: 100, check_in_buffer: 5, no_show_grace_period: 5,
+    department_id: "", name: "", service_code: "", default_service_duration: 8, maximum_capacity: 100,
+    daily_limit: "" as string | number, reopen_threshold: "" as string | number, auto_reopen_enabled: true,
+    check_in_buffer: 5, no_show_grace_period: 5,
   });
   const [counterForm, setCounterForm] = useState({ department_id: "", counter_name: "", queue_id: "", staff_id: "" });
   const [staffForm, setStaffForm] = useState({ full_name: "", email: "", password: "", role: "STAFF" as "STAFF" | "ADMIN" });
@@ -813,61 +842,174 @@ function OrgSettingsForm({ org, busy, onSave }: { org: any; busy: boolean; onSav
     description: org.description || "",
     physical_address: org.physical_address || "",
     locality: org.locality || "",
-    latitude: org.latitude ?? "",
-    longitude: org.longitude ?? "",
+    latitude: org.latitude ?? 27.1767,
+    longitude: org.longitude ?? 78.0081,
     timezone: org.timezone || "Asia/Kolkata",
     contact_phone: org.contact_phone || "",
     late_policy: org.late_policy || { allow_extension_requests: true, max_extension_minutes: 15 },
   });
+  const [showAdvancedCoords, setShowAdvancedCoords] = useState(false);
+  const [suggestedAddress, setSuggestedAddress] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const mapRef = useRef<HTMLDivElement | null>(null);
+  const leafletRef = useRef<{ map: L.Map; marker: L.Marker } | null>(null);
+
+  useEffect(() => {
+    if (!mapRef.current || leafletRef.current) return;
+    const lat = Number(form.latitude) || 27.1767;
+    const lng = Number(form.longitude) || 78.0081;
+    const map = L.map(mapRef.current, { zoomControl: true }).setView([lat, lng], 16);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "&copy; OpenStreetMap contributors",
+      maxZoom: 19,
+    }).addTo(map);
+    const marker = L.marker([lat, lng], { draggable: true, icon: PIN_ICON }).addTo(map);
+    marker.on("dragend", async () => {
+      const pos = marker.getLatLng();
+      const nextLat = Number(pos.lat.toFixed(6));
+      const nextLng = Number(pos.lng.toFixed(6));
+      setForm((prev) => ({ ...prev, latitude: nextLat, longitude: nextLng }));
+      // Optional suggestion only: never auto-overwrite manually edited physical_address
+      try {
+        const rev = await api<{ display_name?: string; label?: string }>(`/places/reverse?lat=${nextLat}&lng=${nextLng}`);
+        const addr = rev.display_name || rev.label;
+        if (addr) setSuggestedAddress(addr);
+      } catch {
+        setSuggestedAddress(null);
+      }
+    });
+    leafletRef.current = { map, marker };
+    return () => {
+      map.remove();
+      leafletRef.current = null;
+    };
+  }, []);
+
+  const restoreSavedPin = () => {
+    const lat = Number(org.latitude ?? 27.1767);
+    const lng = Number(org.longitude ?? 78.0081);
+    setForm((prev) => ({ ...prev, latitude: lat, longitude: lng }));
+    setSuggestedAddress(null);
+    if (leafletRef.current) {
+      leafletRef.current.marker.setLatLng([lat, lng]);
+      leafletRef.current.map.setView([lat, lng], 16);
+    }
+  };
 
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        onSave({
-          ...form,
-          latitude: form.latitude === "" ? null : Number(form.latitude),
-          longitude: form.longitude === "" ? null : Number(form.longitude),
-        });
+        setLocalError(null);
+        const lat = Number(form.latitude);
+        const lng = Number(form.longitude);
+        if (Number.isNaN(lat) || lat < -90 || lat > 90 || Number.isNaN(lng) || lng < -180 || lng > 180) {
+          setLocalError("Please select valid coordinates on the map.");
+          return;
+        }
+        onSave({ ...form, latitude: lat, longitude: lng });
       }}
-      className="max-w-2xl rounded-xl border border-slate-200 bg-white p-6 space-y-4"
+      className="max-w-3xl rounded-xl border border-slate-200 bg-white p-6 space-y-5"
     >
-      <h2 className="text-sm font-semibold text-navy-900">Organization &amp; destination settings</h2>
       <div>
-        <label className="block text-xs font-medium text-slate-700">Name</label>
-        <input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })}
-          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        <h2 className="text-sm font-semibold text-navy-900">Organization &amp; destination settings</h2>
+        <p className="mt-0.5 text-xs text-slate-500">
+          Confirmed details here take highest priority over public map data and are never overwritten by automatic refreshes.
+        </p>
       </div>
+
+      {localError && <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{localError}</p>}
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label className="block text-xs font-medium text-slate-700">Public organization name</label>
+          <input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })}
+            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-slate-700">Area / locality</label>
+          <input value={form.locality} onChange={(e) => setForm({ ...form, locality: e.target.value })}
+            placeholder="e.g. Dayalbagh, Agra" className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        </div>
+      </div>
+
       <div>
-        <label className="block text-xs font-medium text-slate-700">Physical address</label>
+        <label className="block text-xs font-medium text-slate-700">Complete physical address (street, landmark, city, state, PIN)</label>
         <input required value={form.physical_address} onChange={(e) => setForm({ ...form, physical_address: e.target.value })}
           className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
       </div>
-      <div className="grid grid-cols-2 gap-3">
-        <div>
-          <label className="block text-xs font-medium text-slate-700">Latitude</label>
-          <input type="number" step="any" value={form.latitude} onChange={(e) => setForm({ ...form, latitude: e.target.value })}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-        </div>
-        <div>
-          <label className="block text-xs font-medium text-slate-700">Longitude</label>
-          <input type="number" step="any" value={form.longitude} onChange={(e) => setForm({ ...form, longitude: e.target.value })}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-        </div>
+
+      <div>
+        <label className="block text-xs font-medium text-slate-700">Public description / arrival instructions</label>
+        <textarea rows={2} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })}
+          placeholder="e.g. Enter through Gate 2 near the reception desk."
+          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
       </div>
-      <div className="grid grid-cols-2 gap-3">
+
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label className="text-xs font-medium text-slate-700 flex items-center gap-1.5">
+            <MapPin className="h-3.5 w-3.5 text-teal-700" /> Customer entrance pin (drag to adjust)
+          </label>
+          <div className="flex items-center gap-2 text-xs">
+            <button type="button" onClick={restoreSavedPin} className="text-slate-600 hover:underline">Restore saved pin</button>
+            <button type="button" onClick={() => setShowAdvancedCoords((v) => !v)} className="text-teal-700 hover:underline">
+              {showAdvancedCoords ? "Hide coordinates" : "Advanced coordinates"}
+            </button>
+          </div>
+        </div>
+        <div ref={mapRef} className="h-56 w-full rounded-xl border border-slate-200 overflow-hidden" />
+        {suggestedAddress && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-200 bg-teal-50/70 px-3 py-2 text-xs text-teal-900">
+            <span className="truncate">Suggested address for moved pin: <strong>{suggestedAddress}</strong></span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button type="button" onClick={() => { setForm((prev) => ({ ...prev, physical_address: suggestedAddress })); setSuggestedAddress(null); }}
+                className="rounded bg-teal-700 px-2 py-1 font-medium text-white hover:bg-teal-800">Use suggestion</button>
+              <button type="button" onClick={() => setSuggestedAddress(null)} className="text-slate-600 hover:underline">Dismiss</button>
+            </div>
+          </div>
+        )}
+        {showAdvancedCoords && (
+          <div className="grid grid-cols-2 gap-3 pt-1">
+            <div>
+              <label className="block text-[11px] text-slate-600">Latitude</label>
+              <input type="number" step="any" value={form.latitude}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setForm({ ...form, latitude: v });
+                  if (leafletRef.current && !Number.isNaN(Number(v))) leafletRef.current.marker.setLatLng([Number(v), Number(form.longitude)]);
+                }}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs" />
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-600">Longitude</label>
+              <input type="number" step="any" value={form.longitude}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setForm({ ...form, longitude: v });
+                  if (leafletRef.current && !Number.isNaN(Number(v))) leafletRef.current.marker.setLatLng([Number(form.latitude), Number(v)]);
+                }}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs" />
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
           <label className="block text-xs font-medium text-slate-700">Time zone (IANA)</label>
           <input required value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })}
             className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
         </div>
         <div>
-          <label className="block text-xs font-medium text-slate-700">Desk contact phone</label>
+          <label className="block text-xs font-medium text-slate-700">Public desk contact phone</label>
           <input value={form.contact_phone} onChange={(e) => setForm({ ...form, contact_phone: e.target.value })}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            placeholder="+91 562 222 0000" className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+          <p className="mt-1 text-[11px] text-slate-500">Shown to customers. Does not change your private login email or account credentials.</p>
         </div>
       </div>
-      <button type="submit" disabled={busy} className="rounded-lg bg-navy-900 px-4 py-2 text-sm font-medium text-white">
+
+      <button type="submit" disabled={busy} className="rounded-lg bg-navy-900 px-4 py-2 text-sm font-medium text-white hover:bg-navy-800 disabled:opacity-50">
         {busy ? "Saving…" : "Save settings"}
       </button>
     </form>

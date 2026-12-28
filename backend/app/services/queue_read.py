@@ -134,6 +134,33 @@ def queue_summary(db: Session, queue: Queue, tz: str) -> dict:
             Token.queue_id == queue.id, Token.service_date == sd,
             Token.status.in_(("WAITING", "CALLED", "CHECKED_IN", "SERVING")))
     ) or 0
+    daily_issued = db.scalar(
+        select(func.count()).select_from(Token).where(
+            Token.queue_id == queue.id, Token.service_date == sd)
+    ) or 0
+    raw_policy = (queue.priority_configuration or {}).get("booking_policy") or {}
+    daily_limit = int(raw_policy["daily_limit"]) if raw_policy.get("daily_limit") is not None else None
+    auto_reopen = bool(raw_policy.get("auto_reopen_enabled", True))
+    raw_thresh = raw_policy.get("reopen_threshold")
+    reopen_threshold = (
+        min(max(int(raw_thresh), 0), max(queue.maximum_capacity - 1, 0))
+        if raw_thresh is not None else max(queue.maximum_capacity - 1, 0)
+    )
+    booking_paused = bool(raw_policy.get("booking_paused", False))
+    pause_reason = raw_policy.get("booking_pause_reason")
+    if queue.status != "OPEN":
+        booking_available, pause_reason = False, pause_reason or "queue_closed"
+    elif booking_paused and pause_reason in ("manual_pause", "manual_close"):
+        booking_available = False
+    elif daily_limit is not None and daily_issued >= daily_limit:
+        booking_available, pause_reason = False, "daily_limit"
+    elif active >= queue.maximum_capacity:
+        booking_available, pause_reason = False, "capacity_reached"
+    elif booking_paused and pause_reason == "capacity_reached" and active > reopen_threshold:
+        booking_available = False
+    else:
+        booking_available, pause_reason = True, None
+    remaining_to_reopen = max(active - reopen_threshold, 0) if pause_reason == "capacity_reached" else 0
     summary = {
         "queue_id": str(queue.id),
         "status": queue.status,
@@ -144,7 +171,16 @@ def queue_summary(db: Session, queue: Queue, tz: str) -> dict:
         "estimate_unavailable_reason": est.reason,
         "estimate_basis": est.basis,
         "avg_service_minutes": round(est.avg_service_minutes, 1),
+        "active_tokens": int(active),
+        "maximum_capacity": queue.maximum_capacity,
         "capacity_remaining": max(queue.maximum_capacity - active, 0),
+        "daily_issued": int(daily_issued),
+        "daily_limit": daily_limit,
+        "auto_reopen_enabled": auto_reopen,
+        "reopen_threshold": reopen_threshold,
+        "booking_available": booking_available,
+        "booking_pause_reason": pause_reason,
+        "remaining_to_reopen": int(remaining_to_reopen),
         "check_in_buffer": queue.check_in_buffer,
     }
     cache_set(key, summary, 15)

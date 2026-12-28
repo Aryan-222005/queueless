@@ -142,6 +142,7 @@ def create_walk_in_token(queue_id: uuid.UUID, body: WalkInIn, user: CurrentUser,
         raise Conflict("Queue is not open for walk-in tokens.", code="queue_unavailable")
 
     sd = local_service_date(org.timezone)
+    active, issued, policy = queue_engine.check_booking_allowed(db, queue, sd)
     stmt = (
         pg_insert(TokenSequence)
         .values(queue_id=queue.id, service_date=sd, last_value=1)
@@ -167,6 +168,7 @@ def create_walk_in_token(queue_id: uuid.UUID, body: WalkInIn, user: CurrentUser,
         queue_position_key=now,
     )
     db.add(tok)
+    queue_engine.mark_capacity_after_issue(queue, active + 1, issued + 1, policy)
     db.flush()
     db.add(
         TokenEvent(

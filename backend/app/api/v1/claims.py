@@ -43,7 +43,7 @@ class ClaimVenueIn(BaseModel):
     osm_id: str = Field(min_length=3, max_length=64, pattern=r"^(node|way|relation)/\d+$")
     source: str = Field("openstreetmap", max_length=32)
     organization_name: str = Field(min_length=2, max_length=180)
-    category: Literal["HEALTHCARE", "HOSPITAL", "BANK", "EDUCATION", "UNIVERSITY", "GOVERNMENT", "OFFICE", "OTHER"]
+    category: Literal["HEALTHCARE", "HOSPITAL", "BANK", "GOVERNMENT", "UTILITIES", "EDUCATION", "UNIVERSITY", "SERVICE_CENTRE", "OFFICE", "OTHER"]
     subcategory: str | None = Field(None, max_length=64)
     physical_address: str = Field(min_length=8, max_length=350)
     city: str | None = Field(None, max_length=120)

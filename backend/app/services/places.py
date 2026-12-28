@@ -26,7 +26,7 @@ from app.services.routing import haversine_m
 
 log = logging.getLogger("queueless.places")
 
-# Overpass tag queries per canonical main category
+# Overpass tag queries per canonical main category (6 primary sectors)
 CATEGORY_FILTERS: dict[str, list[tuple[str, str]]] = {
     "HEALTHCARE": [
         ("amenity", "hospital"),
@@ -39,25 +39,40 @@ CATEGORY_FILTERS: dict[str, list[tuple[str, str]]] = {
         ("healthcare", "optometrist"),
     ],
     "BANK": [("amenity", "bank")],
-    "EDUCATION": [
-        ("amenity", "university"),
-        ("amenity", "college"),
-        ("amenity", "school"),
-        ("office", "educational_institution"),
-    ],
     "GOVERNMENT": [
         ("office", "government"),
         ("amenity", "courthouse"),
         ("amenity", "townhall"),
         ("amenity", "post_office"),
     ],
-    "OFFICE": [
-        ("office", "company"),
-        ("office", "administrative"),
-        ("office", "telecommunication"),
-        ("office", "insurance"),
-        ("office", "courier"),
+    "UTILITIES": [
+        ("office", "energy_supplier"),
+        ("office", "water_utility"),
+        ("office", "utility"),
     ],
+    "EDUCATION": [
+        ("amenity", "university"),
+        ("amenity", "college"),
+        ("amenity", "school"),
+        ("office", "educational_institution"),
+    ],
+    "SERVICE_CENTRE": [
+        ("office", "telecommunication"),
+        ("shop", "mobile_phone"),
+        ("shop", "electronics"),
+        ("shop", "computer"),
+        ("shop", "car_repair"),
+        ("shop", "motorcycle_repair"),
+    ],
+}
+
+EXCLUDED_POWER = {
+    "substation", "transformer", "line", "minor_line", "cable", "tower",
+    "pole", "portal", "generator", "plant", "switch", "switchgear", "compensator",
+}
+EXCLUDED_MAN_MADE = {
+    "water_tower", "water_works", "reservoir_covered", "pumping_station",
+    "wastewater_plant", "storage_tank", "pipeline", "tower", "mast",
 }
 
 EXCLUDED_LEISURE = {
@@ -75,6 +90,12 @@ PRIVATE_COURIER_TOKENS = (
     "aramex", "trackon", "ecom express", "xpressbees", "professional couriers",
     "first flight", "skynet", "tnt express", "shree maruti", "shree tirupati",
     "overseas courier", "courier",
+)
+
+UTILITY_INFRA_TOKENS = (
+    "substation", "sub station", "sub-station", "transformer", "grid station",
+    "132kv", "33kv", "11kv", "power house", "powerhouse", "switching station",
+    "pump house", "water tank", "overhead tank", "oht ",
 )
 
 
@@ -105,8 +126,8 @@ def _is_private_courier(tags: dict[str, str], name: str) -> bool:
     return any(tok in haystack for tok in PRIVATE_COURIER_TOKENS)
 
 
-def _should_exclude(tags: dict[str, str]) -> bool:
-    """Exclude grounds, playgrounds, sports pitches, locality/place records, and non-establishments."""
+def _should_exclude(tags: dict[str, str], name: str = "") -> bool:
+    """Exclude grounds, playgrounds, sports pitches, utility infrastructure, and locality records."""
     if tags.get("place") in EXCLUDED_PLACE:
         return True
     if tags.get("boundary"):
@@ -115,6 +136,16 @@ def _should_exclude(tags: dict[str, str]) -> bool:
         return True
     if tags.get("landuse") in EXCLUDED_LANDUSE and not tags.get("building"):
         return True
+    if (tags.get("power") or "").lower() in EXCLUDED_POWER:
+        return True
+    if (tags.get("man_made") or "").lower() in EXCLUDED_MAN_MADE:
+        return True
+    if name:
+        low = name.lower()
+        if any(tok in low for tok in UTILITY_INFRA_TOKENS) and not any(
+            k in low for k in ("customer care", "customer service", "bill", "office", "centre", "center")
+        ):
+            return True
     return False
 
 
@@ -124,7 +155,7 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
     Returns (None, None) when an element is irrelevant/excluded or too ambiguous.
     Never classifies solely by name; uses reliable OSM tags first.
     """
-    if _should_exclude(tags):
+    if _should_exclude(tags, name):
         return None, None
 
     amenity = (tags.get("amenity") or "").lower()
@@ -133,9 +164,10 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
     office = (tags.get("office") or "").lower()
     shop = (tags.get("shop") or "").lower()
     government = (tags.get("government") or "").lower()
+    utility = (tags.get("utility") or "").lower()
+    low_name = name.lower()
 
     # --- HEALTHCARE (check specific subcategories before generic hospital/clinic) ---
-    low_name = name.lower()
     is_pharmacy_store = any(
         k in low_name for k in ("medical shop", "medical store", "chemist", "pharmacy", "druggist", "medicos")
     ) and not any(k in low_name for k in ("hospital", "nursing home", "medical college"))
@@ -155,13 +187,23 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
             return "HEALTHCARE", "Pharmacies"
         return "HEALTHCARE", "Hospitals"
 
-    # --- BANKS ---
+    # --- BANKING ---
     if amenity == "bank":
+        if any(k in low_name for k in ("cooperative", "co-operative", "sahkari")):
+            return "BANK", "Cooperative banks"
         return "BANK", None
+
+    # --- UTILITIES (public-facing customer service centres only) ---
+    if office in ("energy_supplier", "water_utility", "utility"):
+        if office == "water_utility" or "water" in utility or "jal" in low_name:
+            return "UTILITIES", "Water supply customer service centres"
+        if "gas" in utility or "green gas" in low_name or "indane" in low_name or "bharat gas" in low_name:
+            return "UTILITIES", "Gas distribution customer service centres"
+        return "UTILITIES", "Electricity customer service centres"
 
     # --- EDUCATION ---
     if office == "educational_institution":
-        return "EDUCATION", "Administrative offices"
+        return "EDUCATION", "Educational administrative offices"
     if amenity == "school":
         return "EDUCATION", "Schools"
     if amenity == "college":
@@ -172,21 +214,38 @@ def classify_osm_tags(tags: dict[str, str], name: str = "") -> tuple[str | None,
     # --- GOVERNMENT (strictly exclude private couriers & ambiguous locality nodes) ---
     if amenity == "post_office":
         if _is_private_courier(tags, name):
-            return "OFFICE", None
-        return "GOVERNMENT", "Public post offices"
+            return None, None
+        return "GOVERNMENT", "Citizen service centres"
     if amenity == "courthouse":
-        return "GOVERNMENT", "Courts"
+        return "GOVERNMENT", "Citizen service centres"
     if amenity == "townhall" or government in ("municipality", "local_authority", "city"):
         return "GOVERNMENT", "Municipal offices"
     if office == "government":
-        if government in ("public_service", "register_office", "citizen", "passport"):
+        if "rto" in low_name or "transport" in low_name:
+            return "GOVERNMENT", "RTO offices"
+        if "aadhaar" in low_name or "aadhar" in low_name or "uidai" in low_name:
+            return "GOVERNMENT", "Aadhaar service centres"
+        if "passport" in low_name or government == "passport":
+            return "GOVERNMENT", "Passport service centres"
+        if "tehsil" in low_name:
+            return "GOVERNMENT", "Tehsil offices"
+        if government in ("public_service", "register_office", "citizen"):
             return "GOVERNMENT", "Citizen service centres"
-        return "GOVERNMENT", "Government offices"
+        return "GOVERNMENT", "Citizen service centres"
 
-    # --- OFFICES ---
-    if office in ("company", "administrative", "telecommunication", "insurance", "courier", "logistics", "ngo", "it"):
-        return "OFFICE", None
+    # --- SERVICE CENTRES ---
+    if office == "telecommunication":
+        return "SERVICE_CENTRE", "Telecom service centres"
+    if shop == "mobile_phone":
+        return "SERVICE_CENTRE", "Mobile repair centres"
+    if shop in ("car_repair", "motorcycle_repair"):
+        return "SERVICE_CENTRE", "Automobile service centres"
+    if shop in ("electronics", "computer"):
+        return "SERVICE_CENTRE", "Electronics service centres"
+    if office in ("repair", "service"):
+        return "SERVICE_CENTRE", "Authorized product repair centres"
 
+    # Legacy generic offices are excluded from primary customer discovery
     return None, None
 
 

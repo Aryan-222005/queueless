@@ -47,7 +47,16 @@ export interface QueueSummary {
   estimate_unavailable_reason: string | null;
   estimate_basis: string;
   avg_service_minutes: number;
+  active_tokens?: number;
+  maximum_capacity?: number;
   capacity_remaining: number;
+  daily_issued?: number;
+  daily_limit?: number | null;
+  auto_reopen_enabled?: boolean;
+  reopen_threshold?: number;
+  booking_available?: boolean;
+  booking_pause_reason?: "capacity_reached" | "daily_limit" | "manual_pause" | "manual_close" | "queue_closed" | null;
+  remaining_to_reopen?: number;
   check_in_buffer: number;
 }
 

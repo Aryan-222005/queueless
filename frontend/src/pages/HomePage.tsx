@@ -43,16 +43,20 @@ const RouteMap = lazy(() => import("../features/arrival/RouteMap"));
 const CATEGORIES = [
   { key: "", label: "All", accent: "border-slate-200 bg-white text-slate-700" },
   { key: "HEALTHCARE", label: "Healthcare", accent: "border-rose-200/70 bg-rose-50/40 text-rose-900" },
-  { key: "BANK", label: "Banks", accent: "border-blue-200/70 bg-blue-50/40 text-blue-900" },
-  { key: "EDUCATION", label: "Education", accent: "border-indigo-200/70 bg-indigo-50/40 text-indigo-900" },
+  { key: "BANK", label: "Banking", accent: "border-blue-200/70 bg-blue-50/40 text-blue-900" },
   { key: "GOVERNMENT", label: "Government", accent: "border-amber-200/70 bg-amber-50/40 text-amber-900" },
-  { key: "OFFICE", label: "Offices", accent: "border-teal-200/70 bg-teal-50/40 text-teal-900" },
+  { key: "UTILITIES", label: "Utilities", accent: "border-cyan-200/70 bg-cyan-50/40 text-cyan-900" },
+  { key: "EDUCATION", label: "Education", accent: "border-indigo-200/70 bg-indigo-50/40 text-indigo-900" },
+  { key: "SERVICE_CENTRE", label: "Service Centres", accent: "border-teal-200/70 bg-teal-50/40 text-teal-900" },
 ];
 
 const SUBCATEGORIES: Record<string, string[]> = {
   HEALTHCARE: ["Hospitals", "Clinics", "Diagnostic centres", "Dental clinics", "Eye care centres", "Pharmacies"],
-  EDUCATION: ["Universities", "Colleges", "Schools", "Administrative offices"],
-  GOVERNMENT: ["Government offices", "Courts", "Public post offices", "Municipal offices", "Citizen service centres"],
+  BANK: ["Public sector banks", "Private sector banks", "Cooperative banks", "Financial service branches"],
+  GOVERNMENT: ["RTO offices", "Aadhaar service centres", "Passport service centres", "Municipal offices", "Tehsil offices", "Citizen service centres"],
+  UTILITIES: ["Electricity customer service centres", "Water supply customer service centres", "Gas distribution customer service centres"],
+  EDUCATION: ["Universities", "Colleges", "Admission centres", "Educational administrative offices"],
+  SERVICE_CENTRE: ["Telecom service centres", "Mobile repair centres", "Electronics service centres", "Automobile service centres", "Authorized product repair centres"],
 };
 
 type PlaceSort = "road_distance" | "travel_time" | "straight_line" | "name";
@@ -672,7 +676,7 @@ export function HomePage() {
                         {org.services.map((svc: ServiceItem) => {
                           const isSelected = selectedQueueId === svc.queue_id;
                           const s = svc.summary;
-                          const unavailable = s.status !== "OPEN" || s.capacity_remaining <= 0;
+                          const unavailable = s.status !== "OPEN" || s.booking_available === false || s.capacity_remaining <= 0;
                           const isFav = favSet.has(svc.service_id);
                           const warn = isSelected
                             ? preBookingWarning(s.estimated_wait_minutes, travelMin, s.check_in_buffer)
