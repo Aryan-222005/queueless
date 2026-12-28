@@ -34,6 +34,7 @@ def user_payload(db, user: User) -> dict:
     ).scalars().all()
     return {
         "id": str(user.id), "full_name": user.full_name, "email": user.email, "phone": user.phone,
+        "is_superadmin": bool(user.is_superadmin),
         "memberships": [{"organization_id": str(m.organization_id), "organization_name": m.organization.name,
                          "organization_type": m.organization.organization_type, "role": m.role} for m in memberships],
     }
@@ -120,3 +121,71 @@ def logout(request: Request, response: Response, db: DB):
 @router.get("/me")
 def me(user: CurrentUser, db: DB):
     return user_payload(db, user)
+
+
+class AcceptInviteIn(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=128)
+
+
+@router.post("/invitations/accept", status_code=201)
+def accept_invitation(body: AcceptInviteIn, request: Request, response: Response, db: DB):
+    """Redeem a single-use 24h staff/admin invitation link and establish the recipient's own password."""
+    import hashlib
+
+    from app.infrastructure.redis_client import cache_get, cache_set
+
+    rate_limit("invite_accept", client_ip(request), 15, 3600)
+    token_hash = hashlib.sha256(body.token.strip().encode()).hexdigest()
+    key = f"invite:tok:{token_hash}"
+    rec = cache_get(key)
+    if not rec:
+        raise Unauthorized("Invitation is invalid or has expired.", code="invite_invalid")
+    if rec.get("status") != "PENDING":
+        raise Conflict("This invitation has already been used or revoked.", code="invite_used")
+    if datetime.fromisoformat(rec["expires_at"]) < datetime.now(UTC):
+        raise Unauthorized("This invitation has expired.", code="invite_expired")
+    if rec["email"].lower() != body.email.lower():
+        raise Forbidden("Invitation email does not match the submitted email address.", code="invite_email_mismatch")
+
+    org_id = uuid.UUID(rec["organization_id"])
+    # Check if org-level index marks this invitation revoked
+    index_key = f"invite:org:{org_id}"
+    org_items = cache_get(index_key) or []
+    for it in org_items:
+        if it.get("id") == rec["id"] and it.get("status") != "PENDING":
+            raise Conflict("This invitation has been revoked or already used.", code="invite_revoked")
+
+    email = body.email.lower()
+    user = db.scalar(select(User).where(User.email == email))
+    if not user:
+        user = User(full_name=rec["full_name"], email=email, password_hash=hash_password(body.password))
+        db.add(user)
+        db.flush()
+        db.add(NotificationPreference(user_id=user.id))
+    elif not verify_password(body.password, user.password_hash):
+        raise Conflict("An account with this email already exists. Please enter your existing password.", code="account_exists")
+
+    # Server-controlled organization_id and role (never taken from client body)
+    existing_mem = db.scalar(
+        select(OrganizationMembership).where(
+            OrganizationMembership.organization_id == org_id,
+            OrganizationMembership.user_id == user.id,
+        )
+    )
+    if existing_mem:
+        existing_mem.role = rec["role"]
+        existing_mem.status = "ACTIVE"
+    else:
+        db.add(OrganizationMembership(organization_id=org_id, user_id=user.id, role=rec["role"], status="ACTIVE"))
+
+    # Mark single-use invitation as ACCEPTED
+    rec["status"] = "ACCEPTED"
+    cache_set(key, rec, 300)
+    for it in org_items:
+        if it.get("id") == rec["id"]:
+            it["status"] = "ACCEPTED"
+    cache_set(index_key, org_items, 86400 * 7)
+    return _issue(db, response, user)
+

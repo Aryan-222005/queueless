@@ -1,4 +1,4 @@
-import { Building2, GraduationCap, Landmark, Stethoscope, Store } from "lucide-react";
+import { Briefcase, Building2, GraduationCap, Landmark, Stethoscope, Store, Wrench, Zap } from "lucide-react";
 
 export function BrandMark({ compact = false }: { compact?: boolean }) {
   return (
@@ -10,7 +10,7 @@ export function BrandMark({ compact = false }: { compact?: boolean }) {
         <path d="M30 22V30L35 33" stroke="#FFFFFF" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
       {!compact && (
-        <span className="text-[17px] font-semibold tracking-tight text-navy-900">
+        <span className="hidden sm:inline text-[17px] font-semibold tracking-tight text-navy-900">
           Queue<span className="text-teal-700">Less</span>
         </span>
       )}
@@ -20,14 +20,22 @@ export function BrandMark({ compact = false }: { compact?: boolean }) {
 
 export function IndustryIcon({ type, className = "h-4 w-4" }: { type: string; className?: string }) {
   switch (type) {
+    case "HEALTHCARE":
     case "HOSPITAL":
       return <Stethoscope className={className} aria-hidden="true" />;
     case "BANK":
       return <Landmark className={className} aria-hidden="true" />;
-    case "UNIVERSITY":
-      return <GraduationCap className={className} aria-hidden="true" />;
     case "GOVERNMENT":
       return <Building2 className={className} aria-hidden="true" />;
+    case "UTILITIES":
+      return <Zap className={className} aria-hidden="true" />;
+    case "EDUCATION":
+    case "UNIVERSITY":
+      return <GraduationCap className={className} aria-hidden="true" />;
+    case "SERVICE_CENTRE":
+      return <Wrench className={className} aria-hidden="true" />;
+    case "OFFICE":
+      return <Briefcase className={className} aria-hidden="true" />;
     default:
       return <Store className={className} aria-hidden="true" />;
   }

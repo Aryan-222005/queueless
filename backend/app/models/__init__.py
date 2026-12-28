@@ -42,6 +42,8 @@ class User(Base):
     phone: Mapped[str | None] = mapped_column(String(32))
     password_hash: Mapped[str] = mapped_column(String(255))
     account_status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
+    is_superadmin: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
+    must_change_password: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -87,6 +89,11 @@ class Organization(Base):
     contact_phone: Mapped[str | None] = mapped_column(String(32))
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE")
     is_demo: Mapped[bool] = mapped_column(default=False)
+    verification_status: Mapped[str] = mapped_column(String(16), default="VERIFIED", server_default="VERIFIED")
+    submitted_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    website: Mapped[str | None] = mapped_column(String(300))
+    osm_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    source: Mapped[str | None] = mapped_column(String(32))
     late_policy: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = _ts()
     updated_at: Mapped[datetime] = mapped_column(
@@ -94,10 +101,86 @@ class Organization(Base):
     )
     departments: Mapped[list["Department"]] = relationship(back_populates="organization", order_by="Department.name")
     __table_args__ = (
-        CheckConstraint("status IN ('ACTIVE','INACTIVE')", name="ck_org_status"),
+        CheckConstraint("status IN ('ACTIVE','INACTIVE','SUSPENDED')", name="ck_org_status"),
+        CheckConstraint("verification_status IN ('VERIFIED','PENDING','REJECTED')", name="ck_org_verification"),
         CheckConstraint("latitude IS NULL OR (latitude BETWEEN -90 AND 90)", name="ck_org_lat"),
         CheckConstraint("longitude IS NULL OR (longitude BETWEEN -180 AND 180)", name="ck_org_lng"),
     )
+
+
+class VenueClaim(Base):
+    """Dedicated claim workflow for onboarding a real OpenStreetMap establishment.
+
+    Claims always start PENDING and require authorized platform admin approval
+    before creating/activating a verified participating organization.
+    """
+
+    __tablename__ = "venue_claims"
+    id: Mapped[uuid.UUID] = _id()
+    osm_element_type: Mapped[str] = mapped_column(String(16))
+    osm_id: Mapped[str] = mapped_column(String(64))
+    source: Mapped[str] = mapped_column(String(32), default="openstreetmap")
+    organization_name: Mapped[str] = mapped_column(String(180))
+    category: Mapped[str] = mapped_column(String(32))
+    subcategory: Mapped[str | None] = mapped_column(String(64))
+    physical_address: Mapped[str | None] = mapped_column(String(350))
+    city: Mapped[str | None] = mapped_column(String(120))
+    district: Mapped[str | None] = mapped_column(String(120))
+    state: Mapped[str | None] = mapped_column(String(120))
+    postal_code: Mapped[str | None] = mapped_column(String(32))
+    country: Mapped[str | None] = mapped_column(String(80))
+    latitude: Mapped[float] = mapped_column(Float)
+    longitude: Mapped[float] = mapped_column(Float)
+    phone: Mapped[str | None] = mapped_column(String(64))
+    website: Mapped[str | None] = mapped_column(String(300))
+    establishment_email: Mapped[str | None] = mapped_column(String(254))
+    registration_number: Mapped[str | None] = mapped_column(String(120))
+    representative_name: Mapped[str] = mapped_column(String(120))
+    designation: Mapped[str] = mapped_column(String(120))
+    official_email: Mapped[str] = mapped_column(String(254))
+    contact_phone: Mapped[str] = mapped_column(String(32))
+    supporting_evidence: Mapped[str | None] = mapped_column(String(500))
+    original_osm_metadata: Mapped[dict] = mapped_column(JSON, default=dict)
+    authorization_declared: Mapped[bool] = mapped_column(default=False)
+    status: Mapped[str] = mapped_column(String(24), default="PENDING")
+    review_notes: Mapped[str | None] = mapped_column(String(500))
+    submitted_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("organizations.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = _ts()
+
+    __table_args__ = (
+        CheckConstraint("osm_element_type IN ('node','way','relation')", name="ck_claim_osm_type"),
+        CheckConstraint(
+            "status IN ('DRAFT','PENDING','UNDER_REVIEW','APPROVED','REJECTED','CORRECTIONS_REQUESTED')",
+            name="ck_claim_status",
+        ),
+        CheckConstraint("latitude BETWEEN -90 AND 90", name="ck_claim_lat"),
+        CheckConstraint("longitude BETWEEN -180 AND 180", name="ck_claim_lng"),
+        Index(
+            "uq_active_claim_per_osm",
+            "osm_id",
+            unique=True,
+            postgresql_where=text("status IN ('PENDING','UNDER_REVIEW','APPROVED')"),
+        ),
+    )
+
+
+class VenueClaimDocument(Base):
+    """Private verification evidence attached to a venue claim (no public URLs)."""
+
+    __tablename__ = "venue_claim_documents"
+    id: Mapped[uuid.UUID] = _id()
+    claim_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("venue_claims.id", ondelete="CASCADE"), index=True)
+    uploaded_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    doc_type: Mapped[str] = mapped_column(String(48), default="OTHER")
+    original_filename: Mapped[str] = mapped_column(String(200))
+    stored_filename: Mapped[str] = mapped_column(String(120), unique=True)
+    content_type: Mapped[str] = mapped_column(String(64))
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = _ts()
 
 
 class OrganizationMembership(Base):
@@ -181,7 +264,7 @@ class ServiceCounter(Base):
     status: Mapped[str] = mapped_column(String(16), default="CLOSED")
     created_at: Mapped[datetime] = _ts()
     __table_args__ = (
-        CheckConstraint("status IN ('OPEN','PAUSED','CLOSED')", name="ck_counter_status"),
+        CheckConstraint("status IN ('OPEN','PAUSED','CLOSED','ARCHIVED')", name="ck_counter_status"),
         UniqueConstraint("department_id", "counter_name", name="uq_counter_name"),
     )
 
@@ -207,7 +290,9 @@ class Token(Base):
     __tablename__ = "tokens"
     id: Mapped[uuid.UUID] = _id()
     queue_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("queues.id", ondelete="CASCADE"))
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    is_walk_in: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
+    walk_in_label: Mapped[str | None] = mapped_column(String(80))
     assigned_counter_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("service_counters.id"))
     token_number: Mapped[str] = mapped_column(String(16))
     sequence_number: Mapped[int] = mapped_column(Integer)
@@ -229,7 +314,7 @@ class Token(Base):
     grace_extension_minutes: Mapped[int] = mapped_column(Integer, default=0)
     recall_count: Mapped[int] = mapped_column(SmallInteger, default=0)
     queue: Mapped[Queue] = relationship()
-    user: Mapped[User] = relationship()
+    user: Mapped[User | None] = relationship()
 
     __mapper_args__ = {"version_id_col": version}
     __table_args__ = (

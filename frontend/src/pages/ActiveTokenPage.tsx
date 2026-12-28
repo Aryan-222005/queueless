@@ -3,20 +3,23 @@ import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
+  Bell,
   Clock,
   ExternalLink,
   LocateFixed,
   MapPin,
   Phone,
+  QrCode,
   RefreshCw,
   Wifi,
   WifiOff,
 } from "lucide-react";
 import { api, ApiError } from "../services/api";
 import { useQueueSocket } from "../services/ws";
-import { ArrivalStatusBanner, TokenStatusBadge } from "../components/StatusBadge";
+import { ArrivalPlanBanner, TokenStatusBadge } from "../components/StatusBadge";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { calculateArrival, formatClock, formatDistance } from "../features/arrival/arrival";
+import { calculateArrivalPlan, formatClock, formatDistance, formatDuration, osmDirectionsUrl } from "../features/arrival/arrival";
+import { useLocationStore } from "../stores/location";
 import type { MetaResponse, RouteEstimate, TokenView } from "../types/api";
 
 const RouteMap = lazy(() => import("../features/arrival/RouteMap"));
@@ -24,10 +27,14 @@ const RouteMap = lazy(() => import("../features/arrival/RouteMap"));
 export function ActiveTokenPage() {
   const { tokenId } = useParams<{ tokenId: string }>();
   const qc = useQueryClient();
+  const globalLoc = useLocationStore((s) => s.location);
 
   // Arrival assistant state (never calls routing on queue events — only on origin/profile/manual refresh)
-  const [origin, setOrigin] = useState<{ lat: number; lng: number } | null>(null);
+  const [origin, setOrigin] = useState<{ lat: number; lng: number } | null>(() =>
+    globalLoc ? { lat: globalLoc.lat, lng: globalLoc.lng } : null
+  );
   const [profile, setProfile] = useState<"driving" | "walking" | "cycling">("driving");
+  const [safetyBufferMin, setSafetyBufferMin] = useState<number>(5);
   const [routeData, setRouteData] = useState<RouteEstimate | null>(null);
   const [routeLoading, setRouteLoading] = useState(false);
   const [locNotice, setLocNotice] = useState<string | null>(null);
@@ -147,11 +154,58 @@ export function ActiveTokenPage() {
     : null;
   const routeStale = routeAgeMin !== null && routeAgeMin >= 5 && parsedManual === null;
 
-  // Instant local arrival calculation on every queue/time change
+  // Keep origin synced if user updates/confirms location from navbar
+  useEffect(() => {
+    if (globalLoc) {
+      setOrigin({ lat: globalLoc.lat, lng: globalLoc.lng });
+    }
+  }, [globalLoc]);
+
+  // Instant local arrival calculation on every queue/time/safety-buffer change
   const arrival = useMemo(() => {
     if (!token || token.status !== "WAITING") return null;
-    return calculateArrival(nowTick, token.estimated_wait_minutes, effectiveTravelMin, token.queue.check_in_buffer);
-  }, [token, nowTick, effectiveTravelMin]);
+    return calculateArrivalPlan(
+      nowTick,
+      token.estimated_wait_minutes,
+      effectiveTravelMin,
+      token.queue.check_in_buffer,
+      safetyBufferMin,
+      token.people_ahead
+    );
+  }, [token, nowTick, effectiveTravelMin, safetyBufferMin]);
+
+  // Expiring HMAC check-in code (zero PII) for QR / counter verification
+  const { data: checkinCode, refetch: refetchCheckinCode } = useQuery({
+    queryKey: ["token-checkin-code", tokenId],
+    queryFn: () =>
+      api<{ token_id: string; token_number: string; code: string; expires_in_seconds: number }>(
+        `/tokens/${tokenId}/checkin-code`
+      ),
+    enabled: Boolean(tokenId && token && (token.status === "CALLED" || token.status === "WAITING")),
+    refetchInterval: 4 * 60_000,
+    staleTime: 60_000,
+  });
+
+  // Optional native browser Notification when token transitions to CALLED (zero paid services)
+  const prevStatusRef = useRef<string | null>(null);
+  const [notifPerm, setNotifPerm] = useState<string>(() =>
+    typeof Notification !== "undefined" ? Notification.permission : "unsupported"
+  );
+  useEffect(() => {
+    if (!token) return;
+    if (prevStatusRef.current && prevStatusRef.current !== "CALLED" && token.status === "CALLED") {
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+        try {
+          new Notification(`Token ${token.token_number} Called`, {
+            body: `Proceed to ${token.counter || "the service counter"} at ${token.organization.name}.`,
+          });
+        } catch {
+          // ignore if browser blocks constructor
+        }
+      }
+    }
+    prevStatusRef.current = token.status;
+  }, [token]);
 
   const requestLocation = () => {
     setLocNotice(null);
@@ -169,7 +223,7 @@ export function ActiveTokenPage() {
       () => {
         setLocNotice("Location permission declined. Click anywhere on the map to pick a starting point, or enter travel minutes manually.");
       },
-      { enableHighAccuracy: false, timeout: 8000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 20_000 }
     );
   };
 
@@ -223,19 +277,31 @@ export function ActiveTokenPage() {
   const allowLateReq = token.organization.late_policy?.allow_extension_requests !== false;
   const maxExt = token.organization.late_policy?.max_extension_minutes ?? 15;
   const externalMapUrl = token.destination
-    ? `https://www.openstreetmap.org/directions?to=${token.destination.latitude}%2C${token.destination.longitude}${
-        origin ? `&from=${origin.lat}%2C${origin.lng}` : ""
-      }`
+    ? osmDirectionsUrl(origin, { lat: token.destination.latitude, lng: token.destination.longitude }, profile)
     : null;
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-6 space-y-5">
       {/* Top bar */}
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <Link to="/app" className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-navy-900">
           <ArrowLeft className="h-4 w-4" /> Services
         </Link>
         <div className="flex items-center gap-2 text-xs text-slate-500">
+          {token.active && notifPerm === "default" && (
+            <button
+              type="button"
+              onClick={async () => {
+                if (typeof Notification !== "undefined") {
+                  const res = await Notification.requestPermission();
+                  setNotifPerm(res);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Bell className="h-3 w-3 text-teal-700" /> Browser alerts
+            </button>
+          )}
           {token.active && (
             <span className="inline-flex items-center gap-1">
               {wsStatus === "connected" ? (
@@ -270,14 +336,34 @@ export function ActiveTokenPage() {
 
         {/* Called / Serving prominence */}
         {token.status === "CALLED" && (
-          <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-950 space-y-1">
-            <p className="text-sm font-semibold">
-              It&apos;s your turn — proceed to {token.counter || "the service counter"}.
-            </p>
-            {token.grace_deadline && (
-              <p className="text-xs">
-                Please report by <strong>{formatClock(new Date(token.grace_deadline), tz)}</strong> to avoid a no-show.
+          <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-950 space-y-2.5">
+            <div className="space-y-1">
+              <p className="text-sm font-semibold">
+                It&apos;s your turn — proceed to {token.counter || "the service counter"}.
               </p>
+              {token.grace_deadline && (
+                <p className="text-xs">
+                  Please report by <strong>{formatClock(new Date(token.grace_deadline), tz)}</strong> to avoid a no-show.
+                </p>
+              )}
+            </div>
+            {checkinCode && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-white px-3 py-2 text-xs text-slate-700">
+                <div className="flex items-center gap-2 min-w-0">
+                  <QrCode className="h-5 w-5 shrink-0 text-navy-900" />
+                  <div className="min-w-0">
+                    <p className="font-semibold text-navy-900">Expiring Check-in Code (5 min TTL, no PII)</p>
+                    <p className="font-mono text-[11px] text-teal-800 break-all">{checkinCode.code}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => refetchCheckinCode()}
+                  className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  <RefreshCw className="h-3 w-3" /> Refresh
+                </button>
+              </div>
             )}
           </div>
         )}
@@ -299,13 +385,13 @@ export function ActiveTokenPage() {
               <div className="rounded-lg bg-slate-50 p-3">
                 <p className="text-xs text-slate-500">Est. queue wait</p>
                 <p className="mt-0.5 text-xl font-bold text-navy-900">
-                  {token.estimated_wait_minutes != null ? `${token.estimated_wait_minutes} min` : "—"}
+                  {token.estimated_wait_minutes != null ? formatDuration(token.estimated_wait_minutes) : "—"}
                 </p>
               </div>
               <div className="rounded-lg bg-slate-50 p-3">
                 <p className="text-xs text-slate-500">Est. travel</p>
                 <p className="mt-0.5 text-xl font-bold text-navy-900">
-                  {effectiveTravelMin != null ? `${effectiveTravelMin} min` : "—"}
+                  {effectiveTravelMin != null ? formatDuration(effectiveTravelMin) : "—"}
                 </p>
               </div>
               <div className="rounded-lg bg-slate-50 p-3">
@@ -322,35 +408,69 @@ export function ActiveTokenPage() {
               </p>
             )}
 
-            {/* 3. Departure & reporting times */}
+            {/* 3. Departure & reporting times (with travel safety buffer — not live traffic) */}
             {arrival && (
               <div className="space-y-3">
-                <ArrivalStatusBanner status={arrival.status} message={arrival.message} />
+                <ArrivalPlanBanner status={arrival.status} message={arrival.message} />
 
-                {arrival.expectedServiceAt && (
-                  <div className="grid grid-cols-3 gap-3 rounded-lg border border-slate-200 p-3.5 text-center">
-                    <div>
-                      <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Leave by</p>
-                      <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.leaveBy, tz)}</p>
-                    </div>
-                    <div className="border-x border-slate-100">
-                      <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Report by</p>
-                      <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.reportBy, tz)}</p>
-                    </div>
-                    <div>
-                      <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Expected turn</p>
-                      <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.expectedServiceAt, tz)}</p>
-                    </div>
+                <div className="grid grid-cols-3 gap-3 rounded-lg border border-slate-200 p-3.5 text-center">
+                  <div>
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Leave by</p>
+                    <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.leaveBy, tz)}</p>
                   </div>
-                )}
+                  <div className="border-x border-slate-100">
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Report by</p>
+                    <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.reportBy, tz)}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">Expected turn</p>
+                    <p className="mt-0.5 text-lg font-bold text-navy-900">{formatClock(arrival.expectedServiceAt, tz)}</p>
+                  </div>
+                </div>
 
-                <p className="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <span>Check-in buffer: {token.queue.check_in_buffer} min</span>
-                  {arrival.bufferMinutes != null && (
-                    <span>· Available buffer: {Math.round(arrival.bufferMinutes)} min</span>
-                  )}
-                  <span>· All wait and arrival times are estimates.</span>
-                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs text-slate-600 rounded-lg bg-slate-50 p-3">
+                  <div>
+                    <span className="text-slate-500 block">Base travel</span>
+                    <strong className="text-navy-900">{formatDuration(arrival.baseTravelMinutes)}</strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Adjusted (+{arrival.safetyBufferMinutes}m buffer)</span>
+                    <strong className="text-navy-900">{formatDuration(arrival.adjustedTravelMinutes)}</strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">Check-in buffer</span>
+                    <strong className="text-navy-900">{arrival.checkInBufferMinutes} min</strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">
+                      {arrival.potentialLatenessMinutes != null ? "Potential lateness" : "Until departure"}
+                    </span>
+                    <strong className={arrival.potentialLatenessMinutes != null ? "text-red-700" : "text-navy-900"}>
+                      {arrival.potentialLatenessMinutes != null
+                        ? `+${formatDuration(arrival.potentialLatenessMinutes)}`
+                        : arrival.timeUntilDepartureMinutes != null
+                        ? formatDuration(arrival.timeUntilDepartureMinutes)
+                        : "—"}
+                    </strong>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                  <label className="inline-flex items-center gap-1.5">
+                    <span>Travel safety buffer:</span>
+                    <select
+                      aria-label="Travel safety buffer"
+                      value={safetyBufferMin}
+                      onChange={(e) => setSafetyBufferMin(Number(e.target.value))}
+                      className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs text-navy-900"
+                    >
+                      {[0, 5, 10, 15, 20].map((m) => (
+                        <option key={m} value={m}>+{m} min</option>
+                      ))}
+                    </select>
+                  </label>
+                  <span>Buffered OSRM estimate — does not include live traffic.</span>
+                </div>
               </div>
             )}
           </>
@@ -450,7 +570,7 @@ export function ActiveTokenPage() {
                   Distance: <strong>{formatDistance(routeData.distance_m)}</strong>
                 </span>
                 <span>
-                  Est. duration: <strong>{Math.round((routeData.duration_s || 0) / 60)} min</strong> ({routeData.profile})
+                  Est. duration: <strong>{formatDuration((routeData.duration_s || 0) / 60)}</strong> ({routeData.profile})
                 </span>
                 {routeData.is_simulated && (
                   <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-900">

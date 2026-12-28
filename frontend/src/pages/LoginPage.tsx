@@ -17,6 +17,7 @@ const DEMO_ACCOUNTS = [
   { label: "Hospital Staff", email: "staff.hospital@demo.queueless.dev", dest: "/staff" },
   { label: "Hospital Admin", email: "admin.hospital@demo.queueless.dev", dest: "/admin" },
   { label: "Bank Admin", email: "admin.bank@demo.queueless.dev", dest: "/admin" },
+  { label: "Platform Super Admin", email: "superadmin@demo.queueless.dev", dest: "/superadmin" },
 ];
 
 export function LoginPage() {
@@ -46,7 +47,10 @@ export function LoginPage() {
       }
       const isAdmin = data.user.memberships.some((m: any) => m.role === "ADMIN");
       const isStaff = data.user.memberships.length > 0;
-      navigate(isAdmin ? "/admin" : isStaff ? "/staff" : "/app", { replace: true });
+      navigate(
+        data.user.is_superadmin ? "/superadmin" : isAdmin ? "/admin" : isStaff ? "/staff" : "/app",
+        { replace: true },
+      );
     } catch (err) {
       setServerError(err instanceof ApiError ? err.message : "Unable to sign in right now.");
     }

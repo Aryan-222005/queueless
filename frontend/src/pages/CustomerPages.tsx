@@ -123,54 +123,145 @@ export function FavouritesPage() {
 
 export function NotificationsPage() {
   const qc = useQueryClient();
+  const [selected, setSelected] = useState<string[]>([]);
   const { data, isLoading } = useQuery({
     queryKey: ["notifications"],
     queryFn: () => api<{ unread: number; items: NotificationItem[] }>("/me/notifications?limit=50"),
   });
 
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["notifications"] });
+    qc.invalidateQueries({ queryKey: ["notifications-count"] });
+  };
+
   const markAll = useMutation({
     mutationFn: () => api("/me/notifications/read", { method: "POST" }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["notifications"] });
-      qc.invalidateQueries({ queryKey: ["notifications-count"] });
+    onSuccess: refresh,
+  });
+
+  const delOne = useMutation({
+    mutationFn: (id: string) => api(`/me/notifications/${id}`, { method: "DELETE" }),
+    onSuccess: (_, id) => {
+      setSelected((prev) => prev.filter((x) => x !== id));
+      refresh();
     },
   });
 
+  const delBulk = useMutation({
+    mutationFn: (ids: string[]) => api("/me/notifications/delete-bulk", { method: "POST", body: { ids } }),
+    onSuccess: () => {
+      setSelected([]);
+      refresh();
+    },
+  });
+
+  const delAll = useMutation({
+    mutationFn: () => api("/me/notifications", { method: "DELETE" }),
+    onSuccess: () => {
+      setSelected([]);
+      refresh();
+    },
+  });
+
+  const items = data?.items || [];
+  const allSelected = items.length > 0 && selected.length === items.length;
+  const toggleOne = (id: string) =>
+    setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+
   return (
     <div className="mx-auto max-w-3xl px-4 py-6 space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-xl font-bold text-navy-900">Notifications</h1>
-        {(data?.unread ?? 0) > 0 && (
-          <button
-            type="button"
-            onClick={() => markAll.mutate()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <CheckCheck className="h-3.5 w-3.5" /> Mark all read
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {(data?.unread ?? 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => markAll.mutate()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <CheckCheck className="h-3.5 w-3.5" /> Mark all read
+            </button>
+          )}
+          {items.length > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => setSelected(allSelected ? [] : items.map((i) => i.id))}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {allSelected ? "Deselect all" : "Select all"}
+              </button>
+              {selected.length > 0 && (
+                <button
+                  type="button"
+                  disabled={delBulk.isPending}
+                  onClick={() => {
+                    if (window.confirm(`Delete ${selected.length} selected notification(s)?`)) {
+                      delBulk.mutate(selected);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-red-700"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> Delete selected ({selected.length})
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={delAll.isPending}
+                onClick={() => {
+                  if (window.confirm("Delete all notifications? Your tokens and history will not be affected.")) {
+                    delAll.mutate();
+                  }
+                }}
+                className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100"
+              >
+                Delete all
+              </button>
+            </>
+          )}
+        </div>
       </div>
       {isLoading ? (
         <div className="h-40 animate-pulse rounded-xl bg-white border border-slate-200" />
-      ) : !data?.items.length ? (
+      ) : !items.length ? (
         <div className="rounded-xl border border-slate-200 bg-white p-8 text-center space-y-2">
           <Bell className="mx-auto h-6 w-6 text-slate-300" />
           <p className="text-sm text-slate-600">No notifications yet.</p>
         </div>
       ) : (
         <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
-          {data.items.map((n) => (
-            <div key={n.id} className={`px-5 py-4 ${n.read ? "" : "bg-teal-50/40"}`}>
-              <div className="flex items-start justify-between gap-2">
-                <p className="text-sm font-semibold text-navy-900">{n.title}</p>
-                <span className="shrink-0 text-xs text-slate-400">{new Date(n.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+          {items.map((n) => (
+            <div key={n.id} className={`flex items-start gap-3 px-5 py-4 ${n.read ? "" : "bg-teal-50/40"}`}>
+              <input
+                type="checkbox"
+                checked={selected.includes(n.id)}
+                onChange={() => toggleOne(n.id)}
+                aria-label={`Select notification ${n.title}`}
+                className="mt-1 h-4 w-4 rounded border-slate-300 text-teal-700"
+              />
+              <div className="flex-1 min-w-0">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-sm font-semibold text-navy-900">{n.title}</p>
+                  <span className="shrink-0 text-xs text-slate-400">
+                    {new Date(n.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                  </span>
+                </div>
+                <p className="mt-1 text-sm text-slate-600">{n.message}</p>
+                {n.link && (
+                  <Link to={n.link} className="mt-2 inline-block text-xs font-medium text-teal-700 hover:underline">
+                    View details →
+                  </Link>
+                )}
               </div>
-              <p className="mt-1 text-sm text-slate-600">{n.message}</p>
-              {n.link && (
-                <Link to={n.link} className="mt-2 inline-block text-xs font-medium text-teal-700 hover:underline">
-                  View details →
-                </Link>
-              )}
+              <button
+                type="button"
+                aria-label={`Delete notification ${n.title}`}
+                disabled={delOne.isPending}
+                onClick={() => delOne.mutate(n.id)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
             </div>
           ))}
         </div>

@@ -13,7 +13,7 @@ QueueLess is a full-stack, location-aware real-time virtual queue and arrival ma
 1. **Minimal-click token booking (≤ 3 primary interactions)** — Returning customers filter by category, select a service inline, and tap **Get Token** to land directly on their live token screen. Favourites and recently used services enable 1-click repeat booking.
 2. **Concurrency-safe real-time queue engine** — PostgreSQL row-level locking (`SELECT ... FOR UPDATE`, `SKIP LOCKED`), partial unique indexes, optimistic versioning, and idempotency keys prevent duplicate tokens, capacity breaches, and double counter assignments under concurrent load.
 3. **Smart Arrival Assistant** — Dynamically computes expected service time, recommended reporting time, recommended departure time, available buffer, and status (`ON_TRACK`, `LEAVE_NOW`, `AT_RISK`, `LIKELY_LATE`, `ESTIMATE_UNAVAILABLE`) with interactive OpenStreetMap/Leaflet routing and manual fallbacks.
-4. **Industry-specific adaptive UI** — One shared React codebase adapts terminology, metadata fields, priority rules, and notices for Hospitals, Banks, Universities, Government offices, and general service centres via backend configuration (`/api/v1/meta`).
+4. **Industry-specific adaptive UI (6 sectors)** — One shared React codebase adapts terminology, metadata fields, priority rules, and notices for **Healthcare**, **Banking**, **Government**, **Utilities**, **Education**, and **Service Centres** via backend configuration (`/api/v1/meta`). See [DEPLOYMENT.md](DEPLOYMENT.md) for zero-mandatory-cost deployment instructions.
 
 ---
 

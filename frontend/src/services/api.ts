@@ -46,10 +46,11 @@ interface FetchOpts {
   body?: unknown;
   headers?: Record<string, string>;
   skipAuthRetry?: boolean;
+  signal?: AbortSignal;
 }
 
 export async function api<T = any>(path: string, opts: FetchOpts = {}): Promise<T> {
-  const { method = "GET", body, headers = {}, skipAuthRetry = false } = opts;
+  const { method = "GET", body, headers = {}, skipAuthRetry = false, signal } = opts;
   const token = useAuthStore.getState().accessToken;
   const reqHeaders: Record<string, string> = { ...headers };
   if (body !== undefined) reqHeaders["Content-Type"] = "application/json";
@@ -58,8 +59,10 @@ export async function api<T = any>(path: string, opts: FetchOpts = {}): Promise<
   const res = await fetch(`/api/v1${path}`, {
     method,
     credentials: "include",
+    cache: path.startsWith("/places/") || path.startsWith("/routing/") ? "no-store" : "default",
     headers: reqHeaders,
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
 
   if (res.status === 401 && !skipAuthRetry && !path.startsWith("/auth/")) {

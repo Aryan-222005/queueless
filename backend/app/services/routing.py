@@ -1,14 +1,19 @@
-"""Routing provider abstraction.
+"""Routing provider abstraction with genuine separate driving/walking/cycling profiles.
 
 Providers:
-  * simulation  — deterministic, clearly labelled; derives a pseudo road distance
-                  (haversine × 1.35) and a constant speed. Never presented as real.
-  * osrm_public — public OSRM demo server (driving only, low volume, usage policy applies).
-  * osrm_self   — self-hosted OSRM (profiles configured via OSRM_SELF_PROFILES).
+  * osrm_public (default) — FOSSGIS OpenStreetMap OSRM servers with separate
+                            road/path graphs per mode:
+                              - driving -> routed-car  (/route/v1/driving)
+                              - walking -> routed-foot (/route/v1/foot)
+                              - cycling -> routed-bike (/route/v1/bike)
+                            Never reuses a driving route with a different speed.
+  * osrm_self             — self-hosted OSRM instance (profiles via OSRM_SELF_PROFILES).
+  * simulation            — deterministic fallback ONLY for explicit demo/test mode;
+                            clearly flagged `is_simulated=True` and never presented as real.
 
-Failures raise RoutingUnavailable; callers keep showing queue data and offer
-manual travel time. Results are cached briefly with coordinates rounded to
-~110 m so the shared cache never stores precise user positions.
+Failures raise RoutingUnavailable; callers keep showing queue/place data and
+offer manual travel duration entry. Straight-line Haversine distance is never
+presented as road distance.
 """
 
 import hashlib
@@ -59,26 +64,38 @@ def supported_profiles() -> list[str]:
     if s.routing_provider == "simulation":
         return list(SIM_SPEED_KMH)
     if s.routing_provider == "osrm_public":
-        return ["driving"]  # the public demo server only guarantees the car profile
+        return ["driving", "walking", "cycling"]
     return [p.strip() for p in s.osrm_self_profiles.split(",") if p.strip()]
+
+
+def _public_osrm_endpoint(profile: str) -> tuple[str, str]:
+    s = get_settings()
+    mapping = {
+        "driving": (s.osrm_driving_url, "driving"),
+        "walking": (s.osrm_walking_url, "foot"),
+        "cycling": (s.osrm_cycling_url, "bike"),
+    }
+    if profile not in mapping:
+        raise RoutingUnavailable("profile_not_supported")
+    return mapping[profile]
 
 
 def _simulate(o: tuple[float, float], d: tuple[float, float], profile: str) -> RouteResult:
     straight = haversine_m(*o, *d)
     dist = straight * 1.35
     dur = dist / (SIM_SPEED_KMH[profile] * 1000 / 3600)
-    # Straight segment only — labelled as simulated in the UI; not a road route.
     return RouteResult("simulation", profile, dist, dur, [list(o), list(d)], True, False, datetime.now(UTC).isoformat())
 
 
-def _osrm(base: str, name: str, o, d, profile: str) -> RouteResult:
-    url = f"{base}/route/v1/{profile}/{o[1]},{o[0]};{d[1]},{d[0]}"
+def _osrm(base: str, osrm_profile: str, public_profile: str, name: str, o, d) -> RouteResult:
+    s = get_settings()
+    url = f"{base}/route/v1/{osrm_profile}/{o[1]},{o[0]};{d[1]},{d[0]}"
     try:
         resp = httpx.get(
             url,
             params={"overview": "simplified", "geometries": "geojson"},
-            timeout=get_settings().routing_timeout_seconds,
-            headers={"User-Agent": "QueueLess/1.0 (portfolio demo)"},
+            timeout=s.routing_timeout_seconds,
+            headers={"User-Agent": s.osm_user_agent},
         )
     except httpx.TimeoutException as exc:
         raise RoutingUnavailable("timeout") from exc
@@ -86,12 +103,17 @@ def _osrm(base: str, name: str, o, d, profile: str) -> RouteResult:
         raise RoutingUnavailable("network_error") from exc
     if resp.status_code != 200:
         raise RoutingUnavailable(f"http_{resp.status_code}")
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RoutingUnavailable("invalid_response") from exc
     if data.get("code") != "Ok" or not data.get("routes"):
         raise RoutingUnavailable("no_route")
     route = data["routes"][0]
     coords = [[lat, lng] for lng, lat in route["geometry"]["coordinates"]]
-    return RouteResult(name, profile, route["distance"], route["duration"], coords, False, False, datetime.now(UTC).isoformat())
+    return RouteResult(
+        name, public_profile, route["distance"], route["duration"], coords, False, False, datetime.now(UTC).isoformat()
+    )
 
 
 def _cache_key(o, d, profile: str, provider: str) -> str:
@@ -99,19 +121,32 @@ def _cache_key(o, d, profile: str, provider: str) -> str:
     return "route:" + hashlib.sha1(raw.encode()).hexdigest()
 
 
-def get_route(origin: tuple[float, float], dest: tuple[float, float], profile: str = "driving") -> tuple[RouteResult, bool]:
+def get_route(
+    origin: tuple[float, float],
+    dest: tuple[float, float],
+    profile: str = "driving",
+    *,
+    force_simulation: bool = False,
+) -> tuple[RouteResult, bool]:
     s = get_settings()
-    if profile not in supported_profiles():
+    provider = "simulation" if force_simulation else s.routing_provider
+    if not force_simulation and profile not in supported_profiles():
         raise RoutingUnavailable("profile_not_supported")
-    key = _cache_key(origin, dest, profile, s.routing_provider)
+    if force_simulation and profile not in SIM_SPEED_KMH:
+        raise RoutingUnavailable("profile_not_supported")
+
+    key = _cache_key(origin, dest, profile, provider)
     cached = cache_get(key)
     if cached:
         return RouteResult(**cached), True
-    if s.routing_provider == "simulation":
+
+    if provider == "simulation":
         result = _simulate(origin, dest, profile)
-    elif s.routing_provider == "osrm_public":
-        result = _osrm(s.osrm_public_url, "osrm_public", origin, dest, profile)
+    elif provider == "osrm_public":
+        base, osrm_prof = _public_osrm_endpoint(profile)
+        result = _osrm(base, osrm_prof, profile, "osrm_public", origin, dest)
     else:
-        result = _osrm(s.osrm_self_url, "osrm_self", origin, dest, profile)
+        result = _osrm(s.osrm_self_url, profile, profile, "osrm_self", origin, dest)
+
     cache_set(key, asdict(result), s.routing_cache_seconds)
     return result, False

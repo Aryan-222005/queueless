@@ -95,8 +95,8 @@ describe("3-interaction booking flow on HomePage", () => {
       </QueryClientProvider>
     );
 
-    // Interaction 1: Select Hospitals category
-    fireEvent.click(screen.getByRole("tab", { name: /Hospitals/i }));
+    // Interaction 1: Select Healthcare category
+    fireEvent.click(screen.getByRole("tab", { name: /Healthcare/i }));
 
     // Interaction 2: Select General Consultation service inline
     const svcBtn = await screen.findByText("General Consultation");

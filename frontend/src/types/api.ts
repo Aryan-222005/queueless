@@ -10,6 +10,7 @@ export interface User {
   full_name: string;
   email: string;
   phone: string | null;
+  is_superadmin?: boolean;
   memberships: Membership[];
 }
 
@@ -46,7 +47,16 @@ export interface QueueSummary {
   estimate_unavailable_reason: string | null;
   estimate_basis: string;
   avg_service_minutes: number;
+  active_tokens?: number;
+  maximum_capacity?: number;
   capacity_remaining: number;
+  daily_issued?: number;
+  daily_limit?: number | null;
+  auto_reopen_enabled?: boolean;
+  reopen_threshold?: number;
+  booking_available?: boolean;
+  booking_pause_reason?: "capacity_reached" | "daily_limit" | "manual_pause" | "manual_close" | "queue_closed" | null;
+  remaining_to_reopen?: number;
   check_in_buffer: number;
 }
 
@@ -65,11 +75,15 @@ export interface ServiceItem {
   open_now: boolean;
 }
 
+export type VenueTier = "PARTICIPATING" | "DISCOVERY_ONLY" | "DEMO";
+
 export interface OrganizationItem {
   id: string;
   name: string;
   slug: string;
   type: string;
+  venue_tier?: VenueTier;
+  verification_status?: string;
   description: string | null;
   address: string;
   locality: string | null;
@@ -78,9 +92,39 @@ export interface OrganizationItem {
   timezone: string;
   is_demo: boolean;
   contact_phone: string | null;
+  website?: string | null;
+  osm_id?: string | null;
   services: ServiceItem[];
   straight_line_distance_m: number | null;
   open_now: boolean;
+}
+
+export interface DiscoveryPlace {
+  osm_element_type: "node" | "way" | "relation";
+  osm_raw_id: string;
+  osm_id: string;
+  venue_tier: "DISCOVERY_ONLY";
+  source: "openstreetmap";
+  name: string;
+  official_name?: string | null;
+  type: string;
+  subcategory: string | null;
+  address: string | null;
+  city: string | null;
+  district?: string | null;
+  state: string | null;
+  postal_code: string | null;
+  country?: string | null;
+  locality: string | null;
+  latitude: number;
+  longitude: number;
+  straight_line_distance_m: number;
+  opening_hours: string | null;
+  website: string | null;
+  phone: string | null;
+  email?: string | null;
+  wikidata?: string | null;
+  operator: string | null;
 }
 
 export interface TokenView {
@@ -125,6 +169,8 @@ export interface TokenView {
     type: string;
     address: string;
     timezone: string;
+    is_demo?: boolean;
+    venue_tier?: VenueTier;
     contact_phone: string | null;
     late_policy: { allow_extension_requests?: boolean; max_extension_minutes?: number };
   };
