@@ -39,11 +39,20 @@ class DecisionIn(BaseModel):
     approve: bool
 
 
-def _token_row(t: Token, name: str) -> dict:
-    # Staff see first name + initial only: enough to call a person, minimal exposure.
-    parts = name.split()
-    display = parts[0] + (f" {parts[-1][0]}." if len(parts) > 1 else "")
+class WalkInIn(BaseModel):
+    label: str | None = None
+    priority_category: str | None = None
+
+
+def _token_row(t: Token, name: str | None) -> dict:
+    # Staff see first name + initial only (or walk-in label): minimal PII exposure.
+    if t.is_walk_in or not name:
+        display = t.walk_in_label or "Walk-in"
+    else:
+        parts = name.split()
+        display = parts[0] + (f" {parts[-1][0]}." if len(parts) > 1 else "")
     return {"id": str(t.id), "token_number": t.token_number, "status": t.status, "customer": display,
+            "is_walk_in": bool(t.is_walk_in),
             "priority_category": t.priority_category, "created_at": t.created_at, "called_at": t.called_at,
             "checked_in_at": t.checked_in_at, "service_started_at": t.service_started_at,
             "grace_extension_minutes": t.grace_extension_minutes, "recall_count": t.recall_count,
@@ -60,7 +69,8 @@ def _accessible_counters(db, user: User):
     stmt = (select(ServiceCounter, Department, Organization)
             .join(Department, Department.id == ServiceCounter.department_id)
             .join(Organization, Organization.id == Department.organization_id)
-            .where((ServiceCounter.id.in_(assigned)) | (Department.organization_id.in_(admin_orgs)))
+            .where((ServiceCounter.id.in_(assigned)) | (Department.organization_id.in_(admin_orgs)),
+                   ServiceCounter.status != "ARCHIVED")
             .order_by(Organization.name, Department.name, ServiceCounter.counter_name))
     return db.execute(stmt).all()
 
@@ -78,7 +88,7 @@ def workspace(user: CurrentUser, db: DB):
             .where(CounterAssignment.counter_id == c.id, CounterAssignment.assignment_status == "ACTIVE").distinct(Queue.id)
         ).all()
         current = db.execute(
-            select(Token, User.full_name).join(User, User.id == Token.user_id)
+            select(Token, User.full_name).outerjoin(User, User.id == Token.user_id)
             .where(Token.assigned_counter_id == c.id, Token.status.in_(("CALLED", "CHECKED_IN", "SERVING")))
         ).first()
         cur = None
@@ -86,6 +96,7 @@ def workspace(user: CurrentUser, db: DB):
             q = db.get(Queue, current[0].queue_id)
             cur = _token_row(*current) | {
                 "queue_name": q.name, "requires_check_in": q.requires_check_in,
+                "expected_service_minutes": q.default_service_duration,
                 "priority_categories": (q.priority_configuration or {}).get("categories", []),
                 "grace_deadline": (current[0].called_at + timedelta(minutes=q.no_show_grace_period + current[0].grace_extension_minutes))
                 if current[0].called_at else None,
@@ -99,7 +110,7 @@ def workspace(user: CurrentUser, db: DB):
                         "summary": queue_summary(db, q, o.timezone)} for q, sname in queues],
             "current": cur,
         })
-    return {"counters": counters}
+    return {"counters": counters, "server_time": datetime.now(UTC)}
 
 
 @router.get("/queues/{queue_id}/waiting")
@@ -107,11 +118,69 @@ def waiting(queue_id: uuid.UUID, user: CurrentUser, db: DB):
     org_id = authz.require_queue_operator(db, user, queue_id)
     tz = db.get(Organization, org_id).timezone
     rows = db.execute(
-        select(Token, User.full_name).join(User, User.id == Token.user_id)
+        select(Token, User.full_name).outerjoin(User, User.id == Token.user_id)
         .where(Token.queue_id == queue_id, Token.status == "WAITING", Token.service_date == local_service_date(tz))
         .order_by(Token.priority.desc(), Token.queue_position_key, Token.id).limit(100)
     ).all()
     return {"items": [_token_row(t, n) for t, n in rows]}
+
+
+@router.post("/queues/{queue_id}/walk-in", status_code=201)
+def create_walk_in_token(queue_id: uuid.UUID, body: WalkInIn, user: CurrentUser, db: DB):
+    """Issue a walk-in token into the exact same authoritative queue used by remote customers."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from app.core.errors import Conflict
+    from app.models import TokenSequence
+    from app.services import queue_index
+    from app.services.events import after_commit, emit_queue_event
+
+    org_id = authz.require_queue_operator(db, user, queue_id)
+    org = db.get(Organization, org_id)
+    queue = db.scalar(select(Queue).where(Queue.id == queue_id).with_for_update())
+    if not queue or queue.status != "OPEN":
+        raise Conflict("Queue is not open for walk-in tokens.", code="queue_unavailable")
+
+    sd = local_service_date(org.timezone)
+    stmt = (
+        pg_insert(TokenSequence)
+        .values(queue_id=queue.id, service_date=sd, last_value=1)
+        .on_conflict_do_update(
+            index_elements=["queue_id", "service_date"],
+            set_={"last_value": TokenSequence.last_value + 1},
+        )
+        .returning(TokenSequence.last_value)
+    )
+    seq = db.execute(stmt).scalar_one()
+    now = datetime.now(UTC)
+    label = (body.label or "").strip()[:80] or "Walk-in"
+    tok = Token(
+        queue_id=queue.id,
+        user_id=None,
+        is_walk_in=True,
+        walk_in_label=label,
+        token_number=f"{queue.token_prefix}-{seq:03d}",
+        sequence_number=seq,
+        service_date=sd,
+        status="WAITING",
+        priority=0,
+        queue_position_key=now,
+    )
+    db.add(tok)
+    db.flush()
+    db.add(
+        TokenEvent(
+            token_id=tok.id,
+            previous_status=None,
+            new_status="WAITING",
+            performed_by=user.id,
+            event_metadata={"walk_in": True, "label": label},
+        )
+    )
+    after_commit(db, lambda: queue_index.add(tok))
+    emit_queue_event(db, queue.id, "TOKEN_CREATED", {"token_number": tok.token_number, "walk_in": True})
+    db.commit()
+    return _token_row(tok, label)
 
 
 @router.post("/counters/{counter_id}/call-next")

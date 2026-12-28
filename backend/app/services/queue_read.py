@@ -21,20 +21,28 @@ def local_service_date(tz: str, now: datetime | None = None) -> date:
 
 
 def avg_service_minutes(db: Session, queue: Queue) -> tuple[float, str]:
+    import statistics
+
     key = f"qs:{queue.id}:avg"
     cached = cache_get(key)
     if cached:
         return cached[0], cached[1]
     since = datetime.now(UTC) - timedelta(days=14)
-    durations = db.execute(
+    raw_durations = db.execute(
         select(func.extract("epoch", Token.completed_at - Token.service_started_at))
-        .where(Token.queue_id == queue.id, Token.status == "COMPLETED", Token.completed_at >= since,
-               Token.service_started_at.is_not(None))
+        .where(
+            Token.queue_id == queue.id,
+            Token.status == "COMPLETED",
+            Token.completed_at >= since,
+            Token.service_started_at.is_not(None),
+        )
         .order_by(Token.completed_at.desc())
         .limit(HISTORY_WINDOW)
     ).scalars().all()
+    # Filter unrealistic outlier completions (< 30s or > 4h) so quick test clicks never distort live wait estimates
+    durations = [float(d) for d in raw_durations if d is not None and 30.0 <= float(d) <= 14400.0]
     if len(durations) >= HISTORY_MIN_SAMPLES:
-        value, basis = sum(float(d) for d in durations) / len(durations) / 60.0, "historical"
+        value, basis = statistics.median(durations) / 60.0, "historical"
     else:
         value, basis = float(queue.default_service_duration), "default"
     cache_set(key, [value, basis], 120)

@@ -1,10 +1,67 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { Download, Plus } from "lucide-react";
+import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { AlertTriangle, Archive, Download, Pencil, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
 import { api, ApiError } from "../services/api";
 
 type Tab = "overview" | "departments" | "services" | "counters" | "staff" | "analytics" | "audit" | "settings";
+
+const ORG_META: Record<string, { deptPh: string; deptCodePh: string; svcCodePh: string; counterPh: string; customerTerm: string; notice?: string }> = {
+  HEALTHCARE: { deptPh: "e.g. General Medicine, Cardiology", deptCodePh: "OPD", svcCodePh: "OPD", counterPh: "e.g. Room 4", customerTerm: "Patients", notice: "Emergency cases must follow authorized clinical triage rather than remote FIFO queues." },
+  HOSPITAL: { deptPh: "e.g. General Medicine, Cardiology", deptCodePh: "OPD", svcCodePh: "OPD", counterPh: "e.g. Room 4", customerTerm: "Patients", notice: "Emergency cases must follow authorized clinical triage rather than remote FIFO queues." },
+  BANK: { deptPh: "e.g. Teller Operations, Account Services", deptCodePh: "TEL", svcCodePh: "KYC", counterPh: "e.g. Desk 3", customerTerm: "Customers", notice: "Do not collect account numbers, PINs, or banking passwords in queue forms." },
+  EDUCATION: { deptPh: "e.g. Admissions, Registrar Office", deptCodePh: "ADM", svcCodePh: "FEE", counterPh: "e.g. Window 2", customerTerm: "Students" },
+  UNIVERSITY: { deptPh: "e.g. Admissions, Registrar Office", deptCodePh: "ADM", svcCodePh: "FEE", counterPh: "e.g. Window 2", customerTerm: "Students" },
+  GOVERNMENT: { deptPh: "e.g. Citizen Services, Revenue", deptCodePh: "CIT", svcCodePh: "CRT", counterPh: "e.g. Window 1", customerTerm: "Citizens" },
+  OFFICE: { deptPh: "e.g. Reception, Customer Support", deptCodePh: "REC", svcCodePh: "SUP", counterPh: "e.g. Desk 1", customerTerm: "Visitors" },
+};
+
+const TEMPLATES_BY_TYPE: Record<string, Array<{ name: string; code: string; duration: number; buffer: number }>> = {
+  HEALTHCARE: [
+    { name: "General OPD Consultation", code: "OPD", duration: 10, buffer: 5 },
+    { name: "Diagnostics & Lab", code: "LAB", duration: 7, buffer: 5 },
+    { name: "Pharmacy Pickup", code: "PHR", duration: 5, buffer: 3 },
+    { name: "Billing Desk", code: "BIL", duration: 5, buffer: 5 },
+  ],
+  HOSPITAL: [
+    { name: "General OPD Consultation", code: "OPD", duration: 10, buffer: 5 },
+    { name: "Diagnostics & Lab", code: "LAB", duration: 7, buffer: 5 },
+    { name: "Pharmacy Pickup", code: "PHR", duration: 5, buffer: 3 },
+    { name: "Billing Desk", code: "BIL", duration: 5, buffer: 5 },
+  ],
+  BANK: [
+    { name: "Cash Deposit & Withdrawal", code: "CSH", duration: 6, buffer: 5 },
+    { name: "KYC Update", code: "KYC", duration: 9, buffer: 5 },
+    { name: "Account Opening", code: "ACC", duration: 15, buffer: 5 },
+    { name: "Loan Enquiries", code: "LON", duration: 12, buffer: 5 },
+  ],
+  UNIVERSITY: [
+    { name: "Admissions Desk", code: "ADM", duration: 10, buffer: 5 },
+    { name: "Fee Payment & Accounts", code: "FEE", duration: 6, buffer: 5 },
+    { name: "Document Verification", code: "DOC", duration: 8, buffer: 5 },
+  ],
+  EDUCATION: [
+    { name: "Admissions Desk", code: "ADM", duration: 10, buffer: 5 },
+    { name: "Fee Payment & Accounts", code: "FEE", duration: 6, buffer: 5 },
+    { name: "Document Verification", code: "DOC", duration: 8, buffer: 5 },
+  ],
+  GOVERNMENT: [
+    { name: "Certificate Collection", code: "CRT", duration: 5, buffer: 5 },
+    { name: "Document Submission", code: "SUB", duration: 10, buffer: 5 },
+    { name: "Citizen Services Desk", code: "CIT", duration: 8, buffer: 5 },
+  ],
+  OFFICE: [
+    { name: "Visitor Reception", code: "REC", duration: 5, buffer: 3 },
+    { name: "Scheduled Appointments", code: "APT", duration: 12, buffer: 5 },
+    { name: "Customer Support", code: "SUP", duration: 8, buffer: 5 },
+  ],
+};
+
+function isoOffset(daysAgo: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() - daysAgo);
+  return d.toISOString().slice(0, 10);
+}
 
 export function AdminDashboard() {
   const qc = useQueryClient();
@@ -13,6 +70,22 @@ export function AdminDashboard() {
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
+  // Analytics range presets
+  const [rangeStart, setRangeStart] = useState(() => isoOffset(6));
+  const [rangeEnd, setRangeEnd] = useState(() => isoOffset(0));
+
+  // Audit search
+  const [auditSearch, setAuditSearch] = useState("");
+
+  // Inline edit states
+  const [editingDeptId, setEditingDeptId] = useState<string | null>(null);
+  const [deptForm, setDeptForm] = useState({ name: "", department_code: "", location_note: "" });
+  const [svcForm, setSvcForm] = useState({
+    department_id: "", name: "", service_code: "", default_service_duration: 8, maximum_capacity: 100, check_in_buffer: 5, no_show_grace_period: 5,
+  });
+  const [counterForm, setCounterForm] = useState({ department_id: "", counter_name: "", queue_id: "", staff_id: "" });
+  const [staffForm, setStaffForm] = useState({ full_name: "", email: "", password: "", role: "STAFF" as "STAFF" | "ADMIN" });
+
   const { data: orgsData, isLoading } = useQuery({
     queryKey: ["admin-orgs"],
     queryFn: () => api<{ items: { id: string; name: string; type: string }[] }>("/admin/orgs"),
@@ -20,11 +93,14 @@ export function AdminDashboard() {
 
   const orgs = orgsData?.items || [];
   const orgId = selectedOrgId || orgs[0]?.id || "";
+  const orgType = (orgs.find((o) => o.id === orgId)?.type || "OFFICE").toUpperCase();
+  const orgMeta = ORG_META[orgType] || ORG_META.OFFICE;
 
   const { data: overview } = useQuery({
     queryKey: ["admin-overview", orgId],
     queryFn: () => api<any>(`/admin/orgs/${orgId}/overview`),
     enabled: Boolean(orgId),
+    refetchInterval: 25_000,
   });
 
   const { data: depts } = useQuery({
@@ -52,14 +128,17 @@ export function AdminDashboard() {
   });
 
   const { data: analytics } = useQuery({
-    queryKey: ["admin-analytics", orgId],
-    queryFn: () => api<any>(`/admin/orgs/${orgId}/analytics`),
+    queryKey: ["admin-analytics", orgId, rangeStart, rangeEnd],
+    queryFn: () => api<any>(`/admin/orgs/${orgId}/analytics?start=${rangeStart}&end=${rangeEnd}`),
     enabled: Boolean(orgId) && tab === "analytics",
   });
 
   const { data: auditLogs } = useQuery({
-    queryKey: ["admin-audit", orgId],
-    queryFn: () => api<{ total: number; items: any[] }>(`/admin/orgs/${orgId}/audit-logs?limit=50`),
+    queryKey: ["admin-audit", orgId, auditSearch],
+    queryFn: () =>
+      api<{ total: number; items: any[] }>(
+        `/admin/orgs/${orgId}/audit-logs?limit=50${auditSearch.trim() ? `&q=${encodeURIComponent(auditSearch.trim())}` : ""}`
+      ),
     enabled: Boolean(orgId) && tab === "audit",
   });
 
@@ -69,20 +148,12 @@ export function AdminDashboard() {
     enabled: Boolean(orgId) && tab === "settings",
   });
 
-  // Inline create form states
-  const [deptForm, setDeptForm] = useState({ name: "", department_code: "", location_note: "" });
-  const [svcForm, setSvcForm] = useState({
-    department_id: "", name: "", service_code: "", default_service_duration: 8, maximum_capacity: 100, check_in_buffer: 5, no_show_grace_period: 5,
-  });
-  const [counterForm, setCounterForm] = useState({ department_id: "", counter_name: "", queue_id: "", staff_id: "" });
-  const [staffForm, setStaffForm] = useState({ full_name: "", email: "", password: "", role: "STAFF" as "STAFF" | "ADMIN" });
-
   const mutate = useMutation({
     mutationFn: ({ path, method = "POST", body }: { path: string; method?: string; body?: any }) =>
       api(path, { method, body }),
     onSuccess: () => {
       setErr(null);
-      setMsg("Saved.");
+      setMsg("Changes saved.");
       qc.invalidateQueries({ queryKey: ["admin-overview", orgId] });
       qc.invalidateQueries({ queryKey: ["admin-depts", orgId] });
       qc.invalidateQueries({ queryKey: ["admin-services", orgId] });
@@ -121,13 +192,15 @@ export function AdminDashboard() {
     { id: "settings", label: "Settings" },
   ];
 
+  const tplList = TEMPLATES_BY_TYPE[orgType] || TEMPLATES_BY_TYPE.OFFICE;
+
   return (
-    <div className="mx-auto max-w-6xl px-4 py-6 space-y-6">
+    <div className="mx-auto max-w-6xl px-4 py-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold text-navy-900">{overview?.organization.name || "Admin"}</h1>
           <p className="text-xs text-slate-500">
-            Organization administration
+            {orgType.charAt(0) + orgType.slice(1).toLowerCase()} administration
             {overview?.organization.is_demo ? " · Seeded demonstration data" : ""}
           </p>
         </div>
@@ -141,6 +214,12 @@ export function AdminDashboard() {
           </select>
         )}
       </div>
+
+      {orgMeta.notice && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-700">
+          {orgMeta.notice}
+        </div>
+      )}
 
       {/* Tabs */}
       <div className="flex gap-1 overflow-x-auto border-b border-slate-200">
@@ -169,17 +248,43 @@ export function AdminDashboard() {
 
       {/* OVERVIEW */}
       {tab === "overview" && overview && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <div className="space-y-5">
+          {overview.alerts?.length > 0 && (
+            <div className="space-y-2">
+              {overview.alerts.map((a: any, i: number) => (
+                <button
+                  key={i}
+                  type="button"
+                  onClick={() => a.tab && setTab(a.tab)}
+                  className={`flex w-full items-center gap-2 rounded-lg border px-3.5 py-2 text-left text-xs font-medium ${
+                    a.level === "error"
+                      ? "border-red-200 bg-red-50 text-red-900"
+                      : a.level === "warning"
+                      ? "border-amber-200 bg-amber-50 text-amber-900"
+                      : "border-slate-200 bg-slate-50 text-slate-700"
+                  }`}
+                >
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>{a.message}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             {[
               { label: "Active departments", value: overview.active_departments },
               { label: "Open queues", value: overview.active_queues },
-              { label: "Customers waiting", value: overview.today.current_waiting },
-              { label: "Open counters", value: `${overview.open_counters} / ${overview.total_counters}` },
+              { label: `${orgMeta.customerTerm} waiting`, value: overview.today.current_waiting },
+              { label: "Open / Paused / Closed", value: `${overview.open_counters} / ${overview.paused_counters ?? 0} / ${overview.closed_counters ?? 0}` },
+              { label: "Completed today", value: overview.today.completed },
+              { label: "No-shows today", value: overview.today.no_show },
+              { label: "Avg wait today", value: overview.today.avg_wait_minutes != null ? `${overview.today.avg_wait_minutes} min` : "—" },
+              { label: "Pending late requests", value: overview.pending_late_requests ?? 0 },
             ].map((m) => (
               <div key={m.label} className="rounded-xl border border-slate-200 bg-white p-4">
                 <p className="text-xs text-slate-500">{m.label}</p>
-                <p className="mt-1 text-2xl font-bold text-navy-900">{m.value}</p>
+                <p className="mt-1 text-xl font-bold text-navy-900">{m.value}</p>
               </div>
             ))}
           </div>
@@ -229,37 +334,109 @@ export function AdminDashboard() {
       {tab === "departments" && (
         <div className="grid gap-6 lg:grid-cols-12">
           <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
-            {(depts?.items || []).map((d: any) => (
-              <div key={d.id} className="px-5 py-3.5 flex justify-between items-center">
-                <div>
-                  <p className="text-sm font-semibold text-navy-900">{d.name} <span className="text-xs font-normal text-slate-500">({d.department_code})</span></p>
-                  {d.location_note && <p className="text-xs text-slate-500">{d.location_note}</p>}
+            {!(depts?.items.length) ? (
+              <p className="p-6 text-center text-sm text-slate-500">No departments created yet.</p>
+            ) : (
+              depts.items.map((d: any) => (
+                <div key={d.id} className="px-5 py-3.5 flex flex-wrap justify-between items-center gap-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-navy-900">
+                      {d.name} <span className="text-xs font-normal text-slate-500">({d.department_code})</span>
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {d.location_note ? `${d.location_note} · ` : ""}
+                      {d.services_count ?? 0} service(s) · {d.counters_count ?? 0} counter(s) · {d.active_tokens ?? 0} active token(s)
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className={`rounded px-2 py-0.5 text-[11px] font-medium ${d.status === "ACTIVE" ? "bg-emerald-50 text-emerald-700" : d.status === "ARCHIVED" ? "bg-slate-100 text-slate-500" : "bg-amber-50 text-amber-800"}`}>
+                      {d.status}
+                    </span>
+                    <button
+                      type="button"
+                      title="Edit department"
+                      onClick={() => {
+                        setEditingDeptId(d.id);
+                        setDeptForm({ name: d.name, department_code: d.department_code, location_note: d.location_note || "" });
+                      }}
+                      className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-navy-900"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    {d.status !== "ARCHIVED" ? (
+                      <button
+                        type="button"
+                        title="Archive department"
+                        onClick={() => {
+                          if (window.confirm(`Archive '${d.name}'? Existing history is preserved.`)) {
+                            mutate.mutate({ path: `/admin/orgs/${orgId}/departments/${d.id}/status`, body: { status: "ARCHIVED" } });
+                          }
+                        }}
+                        className="rounded p-1.5 text-slate-500 hover:bg-amber-50 hover:text-amber-800"
+                      >
+                        <Archive className="h-3.5 w-3.5" />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        title="Restore department"
+                        onClick={() => mutate.mutate({ path: `/admin/orgs/${orgId}/departments/${d.id}/status`, body: { status: "ACTIVE" } })}
+                        className="rounded p-1.5 text-slate-500 hover:bg-emerald-50 hover:text-emerald-700"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      title="Delete unused department"
+                      onClick={() => {
+                        if (window.confirm(`Permanently delete unused department '${d.name}'?`)) {
+                          mutate.mutate({ path: `/admin/orgs/${orgId}/departments/${d.id}`, method: "DELETE" });
+                        }
+                      }}
+                      className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-700"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-                <span className="text-xs font-medium text-emerald-700">{d.status}</span>
-              </div>
-            ))}
+              ))
+            )}
           </div>
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              mutate.mutate({
-                path: `/admin/orgs/${orgId}/departments`,
-                body: { ...deptForm, department_code: deptForm.department_code.toUpperCase() },
-              });
+              const body = { ...deptForm, department_code: deptForm.department_code.toUpperCase() };
+              if (editingDeptId) {
+                mutate.mutate({ path: `/admin/orgs/${orgId}/departments/${editingDeptId}`, method: "PUT", body });
+                setEditingDeptId(null);
+              } else {
+                mutate.mutate({ path: `/admin/orgs/${orgId}/departments`, body });
+              }
               setDeptForm({ name: "", department_code: "", location_note: "" });
             }}
             className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-3 h-fit"
           >
-            <h2 className="text-sm font-semibold text-navy-900 flex items-center gap-1.5"><Plus className="h-4 w-4" /> Add department</h2>
-            <input required placeholder="Department name" value={deptForm.name} onChange={(e) => setDeptForm({ ...deptForm, name: e.target.value })}
+            <h2 className="text-sm font-semibold text-navy-900 flex items-center gap-1.5">
+              <Plus className="h-4 w-4" /> {editingDeptId ? "Edit department" : "Add department"}
+            </h2>
+            <input required placeholder={orgMeta.deptPh} value={deptForm.name} onChange={(e) => setDeptForm({ ...deptForm, name: e.target.value })}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-            <input required placeholder="Code (e.g. CARDIO)" value={deptForm.department_code} onChange={(e) => setDeptForm({ ...deptForm, department_code: e.target.value })}
+            <input required placeholder={`Code (e.g. ${orgMeta.deptCodePh})`} value={deptForm.department_code} onChange={(e) => setDeptForm({ ...deptForm, department_code: e.target.value })}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase" />
-            <input placeholder="Location note (e.g. Floor 2, Wing B)" value={deptForm.location_note} onChange={(e) => setDeptForm({ ...deptForm, location_note: e.target.value })}
+            <input placeholder="Location note (e.g. Ground Floor, Wing A)" value={deptForm.location_note} onChange={(e) => setDeptForm({ ...deptForm, location_note: e.target.value })}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-            <button type="submit" disabled={mutate.isPending} className="rounded-lg bg-navy-900 px-4 py-2 text-sm font-medium text-white">
-              Create department
-            </button>
+            <div className="flex gap-2">
+              <button type="submit" disabled={mutate.isPending} className="rounded-lg bg-navy-900 px-4 py-2 text-sm font-medium text-white">
+                {editingDeptId ? "Save changes" : "Create department"}
+              </button>
+              {editingDeptId && (
+                <button type="button" onClick={() => { setEditingDeptId(null); setDeptForm({ name: "", department_code: "", location_note: "" }); }}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-600">
+                  Cancel
+                </button>
+              )}
+            </div>
           </form>
         </div>
       )}
@@ -269,14 +446,29 @@ export function AdminDashboard() {
         <div className="grid gap-6 lg:grid-cols-12">
           <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
             {(services?.items || []).map((s: any) => (
-              <div key={s.id} className="px-5 py-3.5 space-y-1">
-                <div className="flex justify-between items-center">
-                  <p className="text-sm font-semibold text-navy-900">{s.name} <span className="text-xs font-normal text-slate-500">· {s.department}</span></p>
-                  <span className="text-xs font-medium text-slate-700">Prefix {s.queue.token_prefix}</span>
+              <div key={s.id} className="px-5 py-3.5 flex flex-wrap justify-between items-center gap-2">
+                <div className="space-y-0.5">
+                  <p className="text-sm font-semibold text-navy-900">
+                    {s.name} <span className="text-xs font-normal text-slate-500">· {s.department}</span>
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    Prefix {s.queue.token_prefix} · Cap {s.queue.maximum_capacity} · Avg {s.queue.default_service_duration}m · Buffer {s.queue.check_in_buffer}m · Grace {s.queue.no_show_grace_period}m
+                  </p>
                 </div>
-                <p className="text-xs text-slate-500">
-                  Capacity {s.queue.maximum_capacity} · Avg {s.queue.default_service_duration}m · Buffer {s.queue.check_in_buffer}m · Grace {s.queue.no_show_grace_period}m
-                </p>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-slate-600">{s.status}</span>
+                  {s.status !== "ARCHIVED" ? (
+                    <button type="button" title="Archive service" onClick={() => {
+                      if (window.confirm(`Archive '${s.name}'?`)) mutate.mutate({ path: `/admin/orgs/${orgId}/services/${s.id}/status`, body: { status: "ARCHIVED" } });
+                    }} className="rounded p-1.5 text-slate-500 hover:bg-amber-50 hover:text-amber-800"><Archive className="h-3.5 w-3.5" /></button>
+                  ) : (
+                    <button type="button" title="Restore service" onClick={() => mutate.mutate({ path: `/admin/orgs/${orgId}/services/${s.id}/status`, body: { status: "ACTIVE" } })}
+                      className="rounded p-1.5 text-slate-500 hover:bg-emerald-50 hover:text-emerald-700"><RotateCcw className="h-3.5 w-3.5" /></button>
+                  )}
+                  <button type="button" title="Delete unused service" onClick={() => {
+                    if (window.confirm(`Delete unused service '${s.name}'?`)) mutate.mutate({ path: `/admin/orgs/${orgId}/services/${s.id}`, method: "DELETE" });
+                  }} className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-700"><Trash2 className="h-3.5 w-3.5" /></button>
+                </div>
               </div>
             ))}
           </div>
@@ -292,78 +484,37 @@ export function AdminDashboard() {
             className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-3 h-fit"
           >
             <h2 className="text-sm font-semibold text-navy-900 flex items-center gap-1.5"><Plus className="h-4 w-4" /> Add service &amp; queue</h2>
-            {/* Customizable category-specific quick templates */}
-            {(() => {
-              const orgType = (orgs.find((m) => m.id === orgId)?.type || "OTHER").toUpperCase();
-              const templatesByType: Record<string, Array<{ name: string; code: string; duration: number; buffer: number }>> = {
-                HEALTHCARE: [
-                  { name: "General OPD Consultation", code: "OPD", duration: 10, buffer: 5 },
-                  { name: "Diagnostics & Lab", code: "LAB", duration: 7, buffer: 5 },
-                  { name: "Pharmacy Pickup", code: "PHR", duration: 5, buffer: 3 },
-                  { name: "Billing Desk", code: "BIL", duration: 5, buffer: 5 },
-                ],
-                BANK: [
-                  { name: "Cash Deposit & Withdrawal", code: "CSH", duration: 6, buffer: 5 },
-                  { name: "KYC Update", code: "KYC", duration: 9, buffer: 5 },
-                  { name: "Account Opening", code: "ACC", duration: 15, buffer: 5 },
-                  { name: "Loan Enquiries", code: "LON", duration: 12, buffer: 5 },
-                ],
-                UNIVERSITY: [
-                  { name: "Admissions Desk", code: "ADM", duration: 10, buffer: 5 },
-                  { name: "Fee Payment & Accounts", code: "FEE", duration: 6, buffer: 5 },
-                  { name: "Document Verification", code: "DOC", duration: 8, buffer: 5 },
-                ],
-                EDUCATION: [
-                  { name: "Admissions Desk", code: "ADM", duration: 10, buffer: 5 },
-                  { name: "Fee Payment & Accounts", code: "FEE", duration: 6, buffer: 5 },
-                  { name: "Document Verification", code: "DOC", duration: 8, buffer: 5 },
-                ],
-                GOVERNMENT: [
-                  { name: "Certificate Collection", code: "CRT", duration: 5, buffer: 5 },
-                  { name: "Document Submission", code: "SUB", duration: 10, buffer: 5 },
-                  { name: "Citizen Services Desk", code: "CIT", duration: 8, buffer: 5 },
-                ],
-                OFFICE: [
-                  { name: "Visitor Reception", code: "REC", duration: 5, buffer: 3 },
-                  { name: "Scheduled Appointments", code: "APT", duration: 12, buffer: 5 },
-                  { name: "Customer Support", code: "SUP", duration: 8, buffer: 5 },
-                ],
-              };
-              const list = templatesByType[orgType] || templatesByType.OFFICE;
-              return (
-                <div className="space-y-1">
-                  <p className="text-[11px] font-medium text-slate-500">Quick templates (click to prefill &amp; customize):</p>
-                  <div className="flex flex-wrap gap-1.5">
-                    {list.map((tpl) => (
-                      <button
-                        key={tpl.code}
-                        type="button"
-                        onClick={() =>
-                          setSvcForm((prev) => ({
-                            ...prev,
-                            name: tpl.name,
-                            service_code: tpl.code,
-                            default_service_duration: tpl.duration,
-                            check_in_buffer: tpl.buffer,
-                          }))
-                        }
-                        className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:border-teal-500 hover:text-navy-900"
-                      >
-                        + {tpl.name}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              );
-            })()}
+            <div className="space-y-1">
+              <p className="text-[11px] font-medium text-slate-500">Quick templates (click to prefill):</p>
+              <div className="flex flex-wrap gap-1.5">
+                {tplList.map((tpl) => (
+                  <button
+                    key={tpl.code}
+                    type="button"
+                    onClick={() =>
+                      setSvcForm((prev) => ({
+                        ...prev,
+                        name: tpl.name,
+                        service_code: tpl.code,
+                        default_service_duration: tpl.duration,
+                        check_in_buffer: tpl.buffer,
+                      }))
+                    }
+                    className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:border-teal-500 hover:text-navy-900"
+                  >
+                    + {tpl.name}
+                  </button>
+                ))}
+              </div>
+            </div>
             <select required value={svcForm.department_id} onChange={(e) => setSvcForm({ ...svcForm, department_id: e.target.value })}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
               <option value="">Select department…</option>
-              {(depts?.items || []).map((d: any) => <option key={d.id} value={d.id}>{d.name}</option>)}
+              {(depts?.items || []).filter((d: any) => d.status !== "ARCHIVED").map((d: any) => <option key={d.id} value={d.id}>{d.name}</option>)}
             </select>
             <input required placeholder="Service name" value={svcForm.name} onChange={(e) => setSvcForm({ ...svcForm, name: e.target.value })}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
-            <input required placeholder="Token code (2–6 chars, e.g. ECG)" value={svcForm.service_code} onChange={(e) => setSvcForm({ ...svcForm, service_code: e.target.value })}
+            <input required placeholder={`Token code (2–6 chars, e.g. ${orgMeta.svcCodePh})`} value={svcForm.service_code} onChange={(e) => setSvcForm({ ...svcForm, service_code: e.target.value })}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase" />
             <div className="grid grid-cols-2 gap-2">
               <label className="text-xs text-slate-600">Default duration (m)
@@ -372,6 +523,16 @@ export function AdminDashboard() {
               </label>
               <label className="text-xs text-slate-600">Max capacity
                 <input type="number" min={1} value={svcForm.maximum_capacity} onChange={(e) => setSvcForm({ ...svcForm, maximum_capacity: Number(e.target.value) })}
+                  className="mt-1 w-full rounded border border-slate-300 px-2 py-1.5 text-sm" />
+              </label>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="text-xs text-slate-600">Arrival buffer (m)
+                <input type="number" min={0} value={svcForm.check_in_buffer} onChange={(e) => setSvcForm({ ...svcForm, check_in_buffer: Number(e.target.value) })}
+                  className="mt-1 w-full rounded border border-slate-300 px-2 py-1.5 text-sm" />
+              </label>
+              <label className="text-xs text-slate-600">Grace period (m)
+                <input type="number" min={0} value={svcForm.no_show_grace_period} onChange={(e) => setSvcForm({ ...svcForm, no_show_grace_period: Number(e.target.value) })}
                   className="mt-1 w-full rounded border border-slate-300 px-2 py-1.5 text-sm" />
               </label>
             </div>
@@ -387,12 +548,24 @@ export function AdminDashboard() {
         <div className="grid gap-6 lg:grid-cols-12">
           <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
             {(counters?.items || []).map((c: any) => (
-              <div key={c.id} className="px-5 py-3.5 space-y-1">
-                <div className="flex justify-between">
+              <div key={c.id} className="px-5 py-3.5 flex flex-wrap justify-between items-center gap-2">
+                <div className="space-y-0.5">
                   <p className="text-sm font-semibold text-navy-900">{c.counter_name} · <span className="font-normal text-slate-500">{c.department}</span></p>
-                  <span className="text-xs font-medium text-slate-700">{c.status}</span>
+                  <p className="text-xs text-slate-500">Queues: {c.queues.join(", ") || "None"} · Staff: {c.staff.join(", ") || "Unassigned"}</p>
                 </div>
-                <p className="text-xs text-slate-500">Queues: {c.queues.join(", ") || "None"} · Staff: {c.staff.join(", ") || "Unassigned"}</p>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-slate-700">{c.status}</span>
+                  {c.status !== "ARCHIVED" ? (
+                    <button type="button" title="Archive counter" onClick={() => mutate.mutate({ path: `/admin/orgs/${orgId}/counters/${c.id}/status`, body: { status: "ARCHIVED" } })}
+                      className="rounded p-1.5 text-slate-500 hover:bg-amber-50 hover:text-amber-800"><Archive className="h-3.5 w-3.5" /></button>
+                  ) : (
+                    <button type="button" title="Restore counter" onClick={() => mutate.mutate({ path: `/admin/orgs/${orgId}/counters/${c.id}/status`, body: { status: "CLOSED" } })}
+                      className="rounded p-1.5 text-slate-500 hover:bg-emerald-50 hover:text-emerald-700"><RotateCcw className="h-3.5 w-3.5" /></button>
+                  )}
+                  <button type="button" title="Delete unused counter" onClick={() => {
+                    if (window.confirm(`Delete unused counter '${c.counter_name}'?`)) mutate.mutate({ path: `/admin/orgs/${orgId}/counters/${c.id}`, method: "DELETE" });
+                  }} className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-700"><Trash2 className="h-3.5 w-3.5" /></button>
+                </div>
               </div>
             ))}
           </div>
@@ -416,19 +589,19 @@ export function AdminDashboard() {
             <select required value={counterForm.department_id} onChange={(e) => setCounterForm({ ...counterForm, department_id: e.target.value })}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
               <option value="">Select department…</option>
-              {(depts?.items || []).map((d: any) => <option key={d.id} value={d.id}>{d.name}</option>)}
+              {(depts?.items || []).filter((d: any) => d.status !== "ARCHIVED").map((d: any) => <option key={d.id} value={d.id}>{d.name}</option>)}
             </select>
-            <input required placeholder="Counter name (e.g. Room 4)" value={counterForm.counter_name} onChange={(e) => setCounterForm({ ...counterForm, counter_name: e.target.value })}
+            <input required placeholder={orgMeta.counterPh} value={counterForm.counter_name} onChange={(e) => setCounterForm({ ...counterForm, counter_name: e.target.value })}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
             <select value={counterForm.queue_id} onChange={(e) => setCounterForm({ ...counterForm, queue_id: e.target.value })}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
               <option value="">Assign queue (optional)…</option>
-              {(services?.items || []).map((s: any) => <option key={s.queue.id} value={s.queue.id}>{s.name}</option>)}
+              {(services?.items || []).filter((s: any) => s.status !== "ARCHIVED").map((s: any) => <option key={s.queue.id} value={s.queue.id}>{s.name}</option>)}
             </select>
             <select value={counterForm.staff_id} onChange={(e) => setCounterForm({ ...counterForm, staff_id: e.target.value })}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
               <option value="">Assign staff (optional)…</option>
-              {(staff?.items || []).map((u: any) => <option key={u.user_id} value={u.user_id}>{u.full_name}</option>)}
+              {(staff?.items || []).filter((u: any) => u.status === "ACTIVE").map((u: any) => <option key={u.user_id} value={u.user_id}>{u.full_name}</option>)}
             </select>
             <button type="submit" disabled={mutate.isPending} className="rounded-lg bg-navy-900 px-4 py-2 text-sm font-medium text-white">
               Create counter
@@ -442,12 +615,25 @@ export function AdminDashboard() {
         <div className="grid gap-6 lg:grid-cols-12">
           <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
             {(staff?.items || []).map((m: any) => (
-              <div key={m.user_id} className="flex items-center justify-between px-5 py-3.5">
+              <div key={m.user_id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
                 <div>
                   <p className="text-sm font-semibold text-navy-900">{m.full_name} <span className="text-xs font-normal text-slate-500">({m.role})</span></p>
                   <p className="text-xs text-slate-500">{m.email}</p>
                 </div>
-                <span className={`text-xs font-medium ${m.status === "ACTIVE" ? "text-emerald-700" : "text-slate-400"}`}>{m.status}</span>
+                <div className="flex items-center gap-2">
+                  <span className={`text-xs font-medium ${m.status === "ACTIVE" ? "text-emerald-700" : "text-slate-400"}`}>{m.status}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      mutate.mutate({
+                        path: `/admin/orgs/${orgId}/staff/${m.user_id}/status?status=${m.status === "ACTIVE" ? "DISABLED" : "ACTIVE"}`,
+                      })
+                    }
+                    className="rounded border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    {m.status === "ACTIVE" ? "Deactivate" : "Activate"}
+                  </button>
+                </div>
               </div>
             ))}
           </div>
@@ -480,17 +666,31 @@ export function AdminDashboard() {
 
       {/* ANALYTICS */}
       {tab === "analytics" && analytics && (
-        <div className="space-y-6">
+        <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs text-slate-600">
-              Showing real database records from <strong>{analytics.range.start}</strong> to <strong>{analytics.range.end}</strong>
-              {analytics.is_demo ? " (includes seeded demonstration history)" : ""}.
-            </p>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              {[["Today", 0, 0], ["Yesterday", 1, 1], ["Last 7d", 6, 0], ["Last 30d", 29, 0]].map(([label, startOff, endOff]) => (
+                <button
+                  key={label as string}
+                  type="button"
+                  onClick={() => {
+                    setRangeStart(isoOffset(startOff as number));
+                    setRangeEnd(isoOffset(endOff as number));
+                  }}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  {label}
+                </button>
+              ))}
+              <span className="ml-2 text-slate-500">
+                {analytics.range.start} → {analytics.range.end}{analytics.is_demo ? " (demo data)" : ""}
+              </span>
+            </div>
             <button
               type="button"
               onClick={async () => {
                 const token = (await import("../stores/auth")).useAuthStore.getState().accessToken;
-                const res = await fetch(`/api/v1/admin/orgs/${orgId}/analytics/export.csv`, {
+                const res = await fetch(`/api/v1/admin/orgs/${orgId}/analytics/export.csv?start=${rangeStart}&end=${rangeEnd}`, {
                   headers: token ? { Authorization: `Bearer ${token}` } : {},
                   credentials: "include",
                 });
@@ -508,19 +708,21 @@ export function AdminDashboard() {
               <Download className="h-3.5 w-3.5" /> Export CSV
             </button>
           </div>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
             {[
+              { label: "Total tokens", value: analytics.total_tokens },
               { label: "Avg wait time", value: analytics.avg_wait_minutes != null ? `${analytics.avg_wait_minutes} min` : "—" },
+              { label: "Median wait", value: analytics.median_wait_minutes != null ? `${analytics.median_wait_minutes} min` : "—" },
               { label: "Avg service time", value: analytics.avg_service_minutes != null ? `${analytics.avg_service_minutes} min` : "—" },
-              { label: "Completed services", value: analytics.completed },
-              { label: "No-show rate", value: analytics.no_show_rate != null ? `${(analytics.no_show_rate * 100).toFixed(1)}%` : "—" },
+              { label: "No-show rate*", value: analytics.no_show_rate != null ? `${(analytics.no_show_rate * 100).toFixed(1)}%` : "—" },
             ].map((m) => (
               <div key={m.label} className="rounded-xl border border-slate-200 bg-white p-4">
                 <p className="text-xs text-slate-500">{m.label}</p>
-                <p className="mt-1 text-2xl font-bold text-navy-900">{m.value}</p>
+                <p className="mt-1 text-xl font-bold text-navy-900">{m.value}</p>
               </div>
             ))}
           </div>
+          <p className="text-[11px] text-slate-500">*No-show rate = No-shows ÷ (Completed + No-shows).</p>
           <div className="grid gap-6 lg:grid-cols-2">
             <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
               <h2 className="text-sm font-semibold text-navy-900">Tokens by day</h2>
@@ -531,6 +733,7 @@ export function AdminDashboard() {
                     <XAxis dataKey="date" tick={{ fontSize: 11 }} />
                     <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
                     <Tooltip />
+                    <Legend />
                     <Bar dataKey="tokens" fill="#0F172A" name="Total tokens" radius={[4, 4, 0, 0]} />
                     <Bar dataKey="completed" fill="#0D9488" name="Completed" radius={[4, 4, 0, 0]} />
                   </BarChart>
@@ -538,17 +741,18 @@ export function AdminDashboard() {
               </div>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
-              <h2 className="text-sm font-semibold text-navy-900">Department performance</h2>
-              <ul className="divide-y divide-slate-100 text-sm">
-                {analytics.departments.map((d: any) => (
-                  <li key={d.name} className="flex justify-between py-2.5">
-                    <span className="font-medium text-navy-900">{d.name}</span>
-                    <span className="text-xs text-slate-600">
-                      {d.completed}/{d.tokens} completed · Avg wait {d.avg_wait_minutes ?? "—"}m
-                    </span>
-                  </li>
-                ))}
-              </ul>
+              <h2 className="text-sm font-semibold text-navy-900">Peak hours</h2>
+              <div className="h-56">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={analytics.peak_hours}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
+                    <XAxis dataKey="hour" tick={{ fontSize: 11 }} />
+                    <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
+                    <Tooltip />
+                    <Bar dataKey="tokens" fill="#0D9488" name="Tokens created" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
             </div>
           </div>
         </div>
@@ -556,27 +760,42 @@ export function AdminDashboard() {
 
       {/* AUDIT LOGS */}
       {tab === "audit" && (
-        <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50 uppercase text-slate-500">
-              <tr>
-                <th className="px-4 py-3">Time</th>
-                <th className="px-4 py-3">Actor</th>
-                <th className="px-4 py-3">Action</th>
-                <th className="px-4 py-3">Resource</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {(auditLogs?.items || []).map((a: any) => (
-                <tr key={a.id}>
-                  <td className="px-4 py-2.5 text-slate-500">{new Date(a.created_at).toLocaleString()}</td>
-                  <td className="px-4 py-2.5 font-medium text-navy-900">{a.actor}</td>
-                  <td className="px-4 py-2.5 font-mono text-slate-700">{a.action}</td>
-                  <td className="px-4 py-2.5 text-slate-500">{a.resource_type}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="space-y-3">
+          <div className="relative max-w-sm">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              value={auditSearch}
+              onChange={(e) => setAuditSearch(e.target.value)}
+              placeholder="Search action or resource…"
+              className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-9 pr-3 text-xs"
+            />
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
+            {!(auditLogs?.items.length) ? (
+              <p className="p-6 text-center text-sm text-slate-500">No audit logs match this filter.</p>
+            ) : (
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 uppercase text-slate-500">
+                  <tr>
+                    <th className="px-4 py-3">Time</th>
+                    <th className="px-4 py-3">Actor</th>
+                    <th className="px-4 py-3">Action</th>
+                    <th className="px-4 py-3">Resource</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {auditLogs.items.map((a: any) => (
+                    <tr key={a.id}>
+                      <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap">{new Date(a.created_at).toLocaleString()}</td>
+                      <td className="px-4 py-2.5 font-medium text-navy-900">{a.actor}</td>
+                      <td className="px-4 py-2.5 font-mono text-teal-800">{a.action}</td>
+                      <td className="px-4 py-2.5 text-slate-600">{a.resource_type}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
         </div>
       )}
 
@@ -613,7 +832,7 @@ function OrgSettingsForm({ org, busy, onSave }: { org: any; busy: boolean; onSav
       }}
       className="max-w-2xl rounded-xl border border-slate-200 bg-white p-6 space-y-4"
     >
-      <h2 className="text-sm font-semibold text-navy-900">Organization &amp; destination coordinates</h2>
+      <h2 className="text-sm font-semibold text-navy-900">Organization &amp; destination settings</h2>
       <div>
         <label className="block text-xs font-medium text-slate-700">Name</label>
         <input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })}

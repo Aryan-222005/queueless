@@ -18,13 +18,16 @@ from app.core.errors import Conflict, NotFound
 from app.core.security import hash_password
 from app.infrastructure.redis_client import cache_delete_prefix
 from app.models import (
+    ACTIVE_TOKEN_STATES,
     AuditLog,
     CounterAssignment,
     Department,
+    LateRequest,
     NotificationPreference,
     Organization,
     OrganizationMembership,
     Queue,
+    RefreshSession,
     Service,
     ServiceCounter,
     Token,
@@ -40,6 +43,13 @@ from app.services.queue_read import local_service_date, queue_summary
 router = APIRouter(prefix="/admin", tags=["admin"])
 Hours = dict[Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"], tuple[str, str]]
 HHMM = r"^([01]\d|2[0-3]):[0-5]\d$"
+
+
+def _csv_safe(val) -> str:
+    s = "" if val is None else str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
 
 
 class OrgIn(BaseModel):
@@ -62,7 +72,7 @@ class DeptIn(BaseModel):
     location_note: str | None = Field(None, max_length=200)
     destination_latitude: float | None = Field(None, ge=-90, le=90)
     destination_longitude: float | None = Field(None, ge=-180, le=180)
-    status: Literal["ACTIVE", "INACTIVE"] = "ACTIVE"
+    status: Literal["ACTIVE", "INACTIVE", "ARCHIVED"] = "ACTIVE"
 
 
 class ServiceIn(BaseModel):
@@ -71,7 +81,7 @@ class ServiceIn(BaseModel):
     service_code: str = Field(min_length=2, max_length=6, pattern=r"^[A-Z0-9]+$")
     description: str | None = Field(None, max_length=500)
     service_configuration: dict = Field(default_factory=dict)
-    status: Literal["ACTIVE", "INACTIVE"] = "ACTIVE"
+    status: Literal["ACTIVE", "INACTIVE", "ARCHIVED"] = "ACTIVE"
     # queue settings (one queue per service in this MVP)
     maximum_capacity: int = Field(100, ge=1, le=2000)
     default_service_duration: int = Field(8, ge=1, le=240)
@@ -95,6 +105,22 @@ class StaffIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
     role: Literal["STAFF", "ADMIN"] = "STAFF"
+
+
+class StaffRoleIn(BaseModel):
+    role: Literal["STAFF", "ADMIN"]
+
+
+class ResetPasswordIn(BaseModel):
+    temporary_password: str = Field(min_length=8, max_length=128)
+
+
+class ResourceStatusIn(BaseModel):
+    status: Literal["ACTIVE", "INACTIVE", "ARCHIVED"]
+
+
+class CounterLifecycleIn(BaseModel):
+    status: Literal["OPEN", "PAUSED", "CLOSED", "ARCHIVED"]
 
 
 class QueueStatusIn(BaseModel):
@@ -158,18 +184,55 @@ def overview(org_id: uuid.UUID, user: CurrentUser, db: DB):
         .select_from(Queue)
         .join(Service, Service.id == Queue.service_id)
         .join(Department, Department.id == Service.department_id)
-        .where(Department.organization_id == org_id)
+        .where(Department.organization_id == org_id, Department.status != "ARCHIVED", Service.status != "ARCHIVED")
         .order_by(Department.name, Service.name)
     ).all()
-    counters = db.scalars(select(ServiceCounter).join(Department).where(Department.organization_id == org_id)).all()
+    counters = db.scalars(
+        select(ServiceCounter)
+        .join(Department)
+        .where(Department.organization_id == org_id, ServiceCounter.status != "ARCHIVED")
+    ).all()
+    all_depts = db.scalars(
+        select(Department).where(Department.organization_id == org_id, Department.status == "ACTIVE")
+    ).all()
     today = local_service_date(o.timezone)
+    q_items = []
+    alerts = []
+    for q, s, d in queues:
+        summ = queue_summary(db, q, o.timezone)
+        q_items.append({"id": str(q.id), "name": q.name, "service": s.name, "department": d.name, "summary": summ})
+        if q.status == "OPEN" and summ["open_counters"] == 0:
+            alerts.append({"level": "warning", "message": f"{q.name} ({d.name}) is OPEN with no available counters.", "tab": "counters"})
+        if q.status == "OPEN" and summ["capacity_remaining"] == 0:
+            alerts.append({"level": "error", "message": f"{q.name} has reached maximum queue capacity.", "tab": "services"})
+
+    dept_with_services = {d.id for _, _, d in queues}
+    for d in all_depts:
+        if d.id not in dept_with_services:
+            alerts.append({"level": "info", "message": f"Department '{d.name}' has no active services configured.", "tab": "services"})
+
+    pending_late = db.scalar(
+        select(func.count()).select_from(LateRequest)
+        .join(Token, Token.id == LateRequest.token_id)
+        .join(Queue, Queue.id == Token.queue_id)
+        .join(Service, Service.id == Queue.service_id)
+        .join(Department, Department.id == Service.department_id)
+        .where(Department.organization_id == org_id, LateRequest.status == "PENDING")
+    ) or 0
+    if pending_late > 0:
+        alerts.append({"level": "warning", "message": f"{pending_late} running-late request(s) awaiting staff decision.", "tab": "overview"})
+
     return {
         "organization": {"id": str(o.id), "name": o.name, "type": o.organization_type, "is_demo": o.is_demo, "timezone": o.timezone},
-        "active_departments": len({d.id for _, _, d in queues if d.status == "ACTIVE"}),
+        "active_departments": len(all_depts),
         "active_queues": sum(1 for q, _, _ in queues if q.status == "OPEN"),
-        "open_counters": sum(1 for c in counters if c.status == "OPEN"), "total_counters": len(counters),
-        "queues": [{"id": str(q.id), "name": q.name, "service": s.name, "department": d.name,
-                    "summary": queue_summary(db, q, o.timezone)} for q, s, d in queues],
+        "open_counters": sum(1 for c in counters if c.status == "OPEN"),
+        "paused_counters": sum(1 for c in counters if c.status == "PAUSED"),
+        "closed_counters": sum(1 for c in counters if c.status == "CLOSED"),
+        "total_counters": len(counters),
+        "pending_late_requests": pending_late,
+        "alerts": alerts,
+        "queues": q_items,
         "today": org_analytics(db, org_id, o.timezone, today, today, today),
     }
 
@@ -179,7 +242,21 @@ def overview(org_id: uuid.UUID, user: CurrentUser, db: DB):
 def list_departments(org_id: uuid.UUID, user: CurrentUser, db: DB):
     _org(db, user, org_id)
     rows = db.scalars(select(Department).where(Department.organization_id == org_id).order_by(Department.name)).all()
-    return {"items": [{c.name: getattr(d, c.key) for c in Department.__table__.columns} for d in rows]}
+    items = []
+    for d in rows:
+        svc_count = db.scalar(select(func.count()).select_from(Service).where(Service.department_id == d.id, Service.status != "ARCHIVED")) or 0
+        ctr_count = db.scalar(select(func.count()).select_from(ServiceCounter).where(ServiceCounter.department_id == d.id, ServiceCounter.status != "ARCHIVED")) or 0
+        active_toks = db.scalar(
+            select(func.count()).select_from(Token)
+            .join(Queue, Queue.id == Token.queue_id)
+            .join(Service, Service.id == Queue.service_id)
+            .where(Service.department_id == d.id, Token.status.in_(ACTIVE_TOKEN_STATES))
+        ) or 0
+        items.append(
+            {c.name: getattr(d, c.key) for c in Department.__table__.columns}
+            | {"id": str(d.id), "services_count": svc_count, "counters_count": ctr_count, "active_tokens": active_toks}
+        )
+    return {"items": items}
 
 
 @router.post("/orgs/{org_id}/departments", status_code=201)
@@ -192,7 +269,7 @@ def create_department(org_id: uuid.UUID, body: DeptIn, user: CurrentUser, db: DB
     except IntegrityError as exc:
         db.rollback()
         raise Conflict("Department code already used.", code="duplicate_code") from exc
-    audit(db, user.id, org_id, "department.created", "department", d.id)
+    audit(db, user.id, org_id, "department.created", "department", d.id, name=d.name)
     _invalidate(db)
     db.commit()
     return {"id": str(d.id)}
@@ -204,7 +281,7 @@ def update_department(org_id: uuid.UUID, dept_id: uuid.UUID, body: DeptIn, user:
     d = _dept_in_org(db, org_id, dept_id)
     for k, v in body.model_dump().items():
         setattr(d, k, v)
-    audit(db, user.id, org_id, "department.updated", "department", d.id)
+    audit(db, user.id, org_id, "department.updated", "department", d.id, name=d.name)
     _invalidate(db)
     try:
         db.commit()
@@ -212,6 +289,45 @@ def update_department(org_id: uuid.UUID, dept_id: uuid.UUID, body: DeptIn, user:
         db.rollback()
         raise Conflict("Department code already used.", code="duplicate_code") from exc
     return {"id": str(d.id)}
+
+
+@router.post("/orgs/{org_id}/departments/{dept_id}/status")
+def set_department_status(org_id: uuid.UUID, dept_id: uuid.UUID, body: ResourceStatusIn, user: CurrentUser, db: DB):
+    _org(db, user, org_id)
+    d = _dept_in_org(db, org_id, dept_id)
+    if body.status == "ARCHIVED":
+        active_toks = db.scalar(
+            select(func.count()).select_from(Token)
+            .join(Queue, Queue.id == Token.queue_id)
+            .join(Service, Service.id == Queue.service_id)
+            .where(Service.department_id == d.id, Token.status.in_(ACTIVE_TOKEN_STATES))
+        ) or 0
+        if active_toks > 0:
+            raise Conflict(f"Cannot archive department while {active_toks} active token(s) remain.", code="active_tokens_exist")
+    prev = d.status
+    d.status = body.status
+    audit(db, user.id, org_id, f"department.{body.status.lower()}", "department", d.id, name=d.name, previous=prev)
+    _invalidate(db)
+    db.commit()
+    return {"id": str(d.id), "status": d.status}
+
+
+@router.delete("/orgs/{org_id}/departments/{dept_id}")
+def delete_department(org_id: uuid.UUID, dept_id: uuid.UUID, user: CurrentUser, db: DB):
+    _org(db, user, org_id)
+    d = _dept_in_org(db, org_id, dept_id)
+    deps = (
+        (db.scalar(select(func.count()).select_from(Service).where(Service.department_id == d.id)) or 0)
+        + (db.scalar(select(func.count()).select_from(ServiceCounter).where(ServiceCounter.department_id == d.id)) or 0)
+    )
+    if deps > 0:
+        raise Conflict("Cannot delete a department that has services or counters. Archive it instead.", code="has_dependents")
+    name = d.name
+    db.delete(d)
+    audit(db, user.id, org_id, "department.deleted", "department", dept_id, name=name)
+    _invalidate(db)
+    db.commit()
+    return {"deleted": True, "id": str(dept_id)}
 
 
 # ---------- services + queues ----------
@@ -288,6 +404,48 @@ def queue_status(org_id: uuid.UUID, queue_id: uuid.UUID, body: QueueStatusIn, us
     return {"id": str(q.id), "status": q.status}
 
 
+@router.post("/orgs/{org_id}/services/{service_id}/status")
+def set_service_status(org_id: uuid.UUID, service_id: uuid.UUID, body: ResourceStatusIn, user: CurrentUser, db: DB):
+    _org(db, user, org_id)
+    s = db.get(Service, service_id)
+    if not s:
+        raise NotFound("Service not found.")
+    _dept_in_org(db, org_id, s.department_id)
+    if body.status == "ARCHIVED":
+        active_toks = db.scalar(
+            select(func.count()).select_from(Token)
+            .join(Queue, Queue.id == Token.queue_id)
+            .where(Queue.service_id == s.id, Token.status.in_(ACTIVE_TOKEN_STATES))
+        ) or 0
+        if active_toks > 0:
+            raise Conflict(f"Cannot archive service while {active_toks} active token(s) remain.", code="active_tokens_exist")
+    s.status = body.status
+    audit(db, user.id, org_id, f"service.{body.status.lower()}", "service", s.id, name=s.name)
+    _invalidate(db)
+    db.commit()
+    return {"id": str(s.id), "status": s.status}
+
+
+@router.delete("/orgs/{org_id}/services/{service_id}")
+def delete_service(org_id: uuid.UUID, service_id: uuid.UUID, user: CurrentUser, db: DB):
+    _org(db, user, org_id)
+    s = db.get(Service, service_id)
+    if not s:
+        raise NotFound("Service not found.")
+    _dept_in_org(db, org_id, s.department_id)
+    has_toks = db.scalar(
+        select(func.count()).select_from(Token).join(Queue, Queue.id == Token.queue_id).where(Queue.service_id == s.id)
+    ) or 0
+    if has_toks > 0:
+        raise Conflict("Cannot delete a service that has token history. Archive it instead.", code="has_history")
+    name = s.name
+    db.delete(s)
+    audit(db, user.id, org_id, "service.deleted", "service", service_id, name=name)
+    _invalidate(db)
+    db.commit()
+    return {"deleted": True, "id": str(service_id)}
+
+
 # ---------- counters ----------
 @router.get("/orgs/{org_id}/counters")
 def list_counters(org_id: uuid.UUID, user: CurrentUser, db: DB):
@@ -335,7 +493,7 @@ def create_counter(org_id: uuid.UUID, body: CounterIn, user: CurrentUser, db: DB
         db.rollback()
         raise Conflict("A counter with this name already exists.", code="duplicate_name") from exc
     _sync_assignments(db, org_id, c, body.queue_ids, body.staff_ids)
-    audit(db, user.id, org_id, "counter.created", "counter", c.id)
+    audit(db, user.id, org_id, "counter.created", "counter", c.id, name=c.counter_name)
     _invalidate(db)
     db.commit()
     return {"id": str(c.id)}
@@ -350,10 +508,48 @@ def update_counter(org_id: uuid.UUID, counter_id: uuid.UUID, body: CounterIn, us
     _dept_in_org(db, org_id, c.department_id)
     c.counter_name = body.counter_name
     _sync_assignments(db, org_id, c, body.queue_ids, body.staff_ids)
-    audit(db, user.id, org_id, "counter.updated", "counter", c.id)
+    audit(db, user.id, org_id, "counter.updated", "counter", c.id, name=c.counter_name)
     _invalidate(db)
     db.commit()
     return {"id": str(c.id)}
+
+
+@router.post("/orgs/{org_id}/counters/{counter_id}/status")
+def set_counter_status_admin(org_id: uuid.UUID, counter_id: uuid.UUID, body: CounterLifecycleIn, user: CurrentUser, db: DB):
+    _org(db, user, org_id)
+    c = db.get(ServiceCounter, counter_id)
+    if not c:
+        raise NotFound("Counter not found.")
+    _dept_in_org(db, org_id, c.department_id)
+    if body.status == "ARCHIVED":
+        active_tok = db.scalar(
+            select(Token.id).where(Token.assigned_counter_id == c.id, Token.status.in_(("CALLED", "CHECKED_IN", "SERVING")))
+        )
+        if active_tok:
+            raise Conflict("Cannot archive a counter that is currently serving a customer.", code="counter_busy")
+    c.status = body.status
+    audit(db, user.id, org_id, f"counter.{body.status.lower()}", "counter", c.id, name=c.counter_name)
+    _invalidate(db)
+    db.commit()
+    return {"id": str(c.id), "status": c.status}
+
+
+@router.delete("/orgs/{org_id}/counters/{counter_id}")
+def delete_counter(org_id: uuid.UUID, counter_id: uuid.UUID, user: CurrentUser, db: DB):
+    _org(db, user, org_id)
+    c = db.get(ServiceCounter, counter_id)
+    if not c:
+        raise NotFound("Counter not found.")
+    _dept_in_org(db, org_id, c.department_id)
+    has_toks = db.scalar(select(func.count()).select_from(Token).where(Token.assigned_counter_id == c.id)) or 0
+    if has_toks > 0:
+        raise Conflict("Cannot delete a counter with token history. Archive it instead.", code="has_history")
+    name = c.counter_name
+    db.delete(c)
+    audit(db, user.id, org_id, "counter.deleted", "counter", counter_id, name=name)
+    _invalidate(db)
+    db.commit()
+    return {"deleted": True, "id": str(counter_id)}
 
 
 # ---------- staff ----------
@@ -363,7 +559,7 @@ def list_staff(org_id: uuid.UUID, user: CurrentUser, db: DB):
     rows = db.execute(select(OrganizationMembership, User).join(User)
                       .where(OrganizationMembership.organization_id == org_id).order_by(User.full_name)).all()
     return {"items": [{"user_id": str(u.id), "full_name": u.full_name, "email": u.email, "role": m.role,
-                       "status": m.status} for m, u in rows]}
+                       "status": m.status, "must_change_password": bool(u.must_change_password)} for m, u in rows]}
 
 
 @router.post("/orgs/{org_id}/staff", status_code=201)
@@ -373,7 +569,7 @@ def create_staff(org_id: uuid.UUID, body: StaffIn, user: CurrentUser, db: DB):
     email = body.email.lower()
     u = db.scalar(select(User).where(User.email == email))
     if u is None:
-        u = User(full_name=body.full_name, email=email, password_hash=hash_password(body.password))
+        u = User(full_name=body.full_name, email=email, password_hash=hash_password(body.password), must_change_password=True)
         db.add(u)
         db.flush()
         db.add(NotificationPreference(user_id=u.id))
@@ -389,6 +585,8 @@ def create_staff(org_id: uuid.UUID, body: StaffIn, user: CurrentUser, db: DB):
 @router.post("/orgs/{org_id}/staff/{user_id}/status")
 def staff_status(org_id: uuid.UUID, user_id: uuid.UUID, user: CurrentUser, db: DB,
                  status: Literal["ACTIVE", "DISABLED"] = Query(...)):
+    from datetime import UTC, datetime
+
     _org(db, user, org_id)
     if user_id == user.id:
         raise Conflict("You cannot change your own access.", code="self_change")
@@ -396,10 +594,72 @@ def staff_status(org_id: uuid.UUID, user_id: uuid.UUID, user: CurrentUser, db: D
                                                        OrganizationMembership.user_id == user_id))
     if not m:
         raise NotFound("Member not found.")
+    if status == "DISABLED" and m.role == "ADMIN":
+        active_admins = db.scalar(
+            select(func.count()).select_from(OrganizationMembership).where(
+                OrganizationMembership.organization_id == org_id,
+                OrganizationMembership.role == "ADMIN",
+                OrganizationMembership.status == "ACTIVE",
+            )
+        ) or 0
+        if active_admins <= 1:
+            raise Conflict("Cannot deactivate the last active organization administrator.", code="last_admin")
     m.status = status
+    if status == "DISABLED":
+        # Revoke active refresh sessions immediately on deactivation
+        sessions = db.scalars(select(RefreshSession).where(RefreshSession.user_id == user_id, RefreshSession.revoked_at.is_(None))).all()
+        now = datetime.now(UTC)
+        for sess in sessions:
+            sess.revoked_at = now
     audit(db, user.id, org_id, f"staff.{status.lower()}", "user", user_id)
     db.commit()
     return {"user_id": str(user_id), "status": status}
+
+
+@router.post("/orgs/{org_id}/staff/{user_id}/role")
+def staff_role(org_id: uuid.UUID, user_id: uuid.UUID, body: StaffRoleIn, user: CurrentUser, db: DB):
+    _org(db, user, org_id)
+    m = db.scalar(select(OrganizationMembership).where(OrganizationMembership.organization_id == org_id,
+                                                       OrganizationMembership.user_id == user_id))
+    if not m:
+        raise NotFound("Member not found.")
+    if m.role == "ADMIN" and body.role != "ADMIN":
+        active_admins = db.scalar(
+            select(func.count()).select_from(OrganizationMembership).where(
+                OrganizationMembership.organization_id == org_id,
+                OrganizationMembership.role == "ADMIN",
+                OrganizationMembership.status == "ACTIVE",
+            )
+        ) or 0
+        if active_admins <= 1:
+            raise Conflict("Cannot demote the last active organization administrator.", code="last_admin")
+    m.role = body.role
+    audit(db, user.id, org_id, "staff.role_changed", "user", user_id, role=body.role)
+    db.commit()
+    return {"user_id": str(user_id), "role": m.role}
+
+
+@router.post("/orgs/{org_id}/staff/{user_id}/reset-password")
+def reset_staff_password(org_id: uuid.UUID, user_id: uuid.UUID, body: ResetPasswordIn, user: CurrentUser, db: DB):
+    from datetime import UTC, datetime
+
+    _org(db, user, org_id)
+    m = db.scalar(select(OrganizationMembership).where(OrganizationMembership.organization_id == org_id,
+                                                       OrganizationMembership.user_id == user_id))
+    if not m:
+        raise NotFound("Member not found.")
+    target = db.get(User, user_id)
+    if not target:
+        raise NotFound("User not found.")
+    target.password_hash = hash_password(body.temporary_password)
+    target.must_change_password = True
+    sessions = db.scalars(select(RefreshSession).where(RefreshSession.user_id == user_id, RefreshSession.revoked_at.is_(None))).all()
+    now = datetime.now(UTC)
+    for sess in sessions:
+        sess.revoked_at = now
+    audit(db, user.id, org_id, "staff.password_reset", "user", user_id)
+    db.commit()
+    return {"user_id": str(user_id), "must_change_password": True}
 
 
 # ---------- analytics + audit ----------
@@ -429,10 +689,21 @@ def export_csv(org_id: uuid.UUID, user: CurrentUser, db: DB, start: date | None 
                       .order_by(Token.created_at)).all()
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["token_number", "service_date", "department", "service", "status", "created_at", "called_at",
+    w.writerow(["token_number", "service_date", "department", "service", "status", "is_walk_in", "created_at", "called_at",
                 "service_started_at", "completed_at"])
-    for t, sn, dn in rows:  # no customer PII in exports
-        w.writerow([t.token_number, t.service_date, dn, sn, t.status, t.created_at, t.called_at, t.service_started_at, t.completed_at])
+    for t, sn, dn in rows:  # no customer PII; formula-injection safe
+        w.writerow([
+            _csv_safe(t.token_number),
+            _csv_safe(t.service_date),
+            _csv_safe(dn),
+            _csv_safe(sn),
+            _csv_safe(t.status),
+            _csv_safe("yes" if t.is_walk_in else "no"),
+            _csv_safe(t.created_at),
+            _csv_safe(t.called_at),
+            _csv_safe(t.service_started_at),
+            _csv_safe(t.completed_at),
+        ])
     audit(db, user.id, org_id, "analytics.exported", "organization", org_id)
     db.commit()
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
@@ -440,12 +711,23 @@ def export_csv(org_id: uuid.UUID, user: CurrentUser, db: DB, start: date | None 
 
 
 @router.get("/orgs/{org_id}/audit-logs")
-def audit_logs(org_id: uuid.UUID, user: CurrentUser, db: DB, limit: int = 50, offset: int = 0, action: str | None = None):
+def audit_logs(
+    org_id: uuid.UUID,
+    user: CurrentUser,
+    db: DB,
+    limit: int = 50,
+    offset: int = 0,
+    action: str | None = None,
+    q: str | None = None,
+):
     _org(db, user, org_id)
     limit = min(max(limit, 1), 100)
     stmt = select(AuditLog, User.full_name).outerjoin(User, User.id == AuditLog.actor_id).where(AuditLog.organization_id == org_id)
     if action:
         stmt = stmt.where(AuditLog.action.startswith(action))
+    if q and q.strip():
+        needle = f"%{q.strip().lower()}%"
+        stmt = stmt.where(func.lower(AuditLog.action).like(needle) | func.lower(AuditLog.resource_type).like(needle))
     total = db.scalar(select(func.count()).select_from(stmt.subquery()))
     rows = db.execute(stmt.order_by(AuditLog.created_at.desc()).limit(limit).offset(offset)).all()
     return {"total": total, "items": [{"id": a.id, "actor": n or "System", "action": a.action, "resource_type": a.resource_type,
