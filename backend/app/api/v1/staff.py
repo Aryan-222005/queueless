@@ -60,18 +60,29 @@ def _token_row(t: Token, name: str | None) -> dict:
 
 
 def _accessible_counters(db, user: User):
-    """Admins: every counter in their orgs. Staff: counters they are assigned to."""
-    admin_orgs = db.scalars(select(OrganizationMembership.organization_id).where(
-        OrganizationMembership.user_id == user.id, OrganizationMembership.role == "ADMIN",
-        OrganizationMembership.status == "ACTIVE")).all()
-    assigned = select(CounterAssignment.counter_id).where(CounterAssignment.staff_id == user.id,
-                                                          CounterAssignment.assignment_status == "ACTIVE")
-    stmt = (select(ServiceCounter, Department, Organization)
-            .join(Department, Department.id == ServiceCounter.department_id)
-            .join(Organization, Organization.id == Department.organization_id)
-            .where((ServiceCounter.id.in_(assigned)) | (Department.organization_id.in_(admin_orgs)),
-                   ServiceCounter.status != "ARCHIVED")
-            .order_by(Organization.name, Department.name, ServiceCounter.counter_name))
+    """Admins: every counter in their active orgs. Staff: counters they are actively assigned to."""
+    admin_orgs = db.scalars(
+        select(OrganizationMembership.organization_id).where(
+            OrganizationMembership.user_id == user.id,
+            OrganizationMembership.role == "ADMIN",
+            OrganizationMembership.status == "ACTIVE",
+        )
+    ).all()
+    assigned = select(CounterAssignment.counter_id).where(
+        CounterAssignment.staff_id == user.id,
+        CounterAssignment.assignment_status == "ACTIVE",
+    )
+    stmt = (
+        select(ServiceCounter, Department, Organization)
+        .join(Department, Department.id == ServiceCounter.department_id)
+        .join(Organization, Organization.id == Department.organization_id)
+        .where(
+            (ServiceCounter.id.in_(assigned)) | (Department.organization_id.in_(admin_orgs)),
+            ServiceCounter.status != "ARCHIVED",
+            Organization.status != "SUSPENDED",
+        )
+        .order_by(Organization.name, Department.name, ServiceCounter.counter_name)
+    )
     return db.execute(stmt).all()
 
 
@@ -179,8 +190,11 @@ def create_walk_in_token(queue_id: uuid.UUID, body: WalkInIn, user: CurrentUser,
             event_metadata={"walk_in": True, "label": label},
         )
     )
+    from app.services.notifications import audit
+
     after_commit(db, lambda: queue_index.add(tok))
     emit_queue_event(db, queue.id, "TOKEN_CREATED", {"token_number": tok.token_number, "walk_in": True})
+    audit(db, user.id, org.id, "token.walk_in_issued", "token", tok.id, token_number=tok.token_number, queue=queue.name)
     db.commit()
     return _token_row(tok, label)
 

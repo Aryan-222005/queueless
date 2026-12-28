@@ -288,11 +288,41 @@ def main() -> None:
         bank_admin = get_or_create_user(db, "admin.bank@demo.queueless.dev", "Priya Menon")
         uni_staff = get_or_create_user(db, "staff.university@demo.queueless.dev", "Suresh Iyer")
         gov_staff = get_or_create_user(db, "staff.gov@demo.queueless.dev", "Kavita Joshi")
+        gov_admin = get_or_create_user(db, "admin.gov@demo.queueless.dev", "Rajesh Verma")
+        uni_admin = get_or_create_user(db, "admin.university@demo.queueless.dev", "Dr. Sunita Sharma")
         office_staff = get_or_create_user(db, "staff.office@demo.queueless.dev", "Deepak Verma")
 
         util_staff = get_or_create_user(db, "staff.utilities@demo.queueless.dev", "Anil Kumar")
         util_admin = get_or_create_user(db, "admin.utilities@demo.queueless.dev", "Neha Agarwal")
         svc_admin = get_or_create_user(db, "admin.service@demo.queueless.dev", "Vikash Gupta")
+
+        # Safely reconcile obsolete legacy demo organizations (preserve all historical rows!)
+        legacy_slugs = (
+            "deccan-metro-bank-demo",
+            "st-jude-hospital-demo",
+            "ktu-campus-demo",
+            "civic-seva-koramangala-demo",
+            "sikandra-demo-office",
+        )
+        legacy_orgs = db.scalars(
+            select(Organization).where(Organization.is_demo.is_(True), Organization.slug.in_(legacy_slugs))
+        ).all()
+        for leg in legacy_orgs:
+            leg.status = "SUSPENDED"
+            for m in db.scalars(
+                select(OrganizationMembership).where(
+                    OrganizationMembership.organization_id == leg.id,
+                    OrganizationMembership.status == "ACTIVE",
+                )
+            ).all():
+                m.status = "INACTIVE"
+            for ca in db.scalars(
+                select(CounterAssignment)
+                .join(ServiceCounter, ServiceCounter.id == CounterAssignment.counter_id)
+                .join(Department, Department.id == ServiceCounter.department_id)
+                .where(Department.organization_id == leg.id, CounterAssignment.assignment_status == "ACTIVE")
+            ).all():
+                ca.assignment_status = "INACTIVE"
 
         # Background customers for active queues & history
         bg_customers = [
@@ -406,7 +436,8 @@ def main() -> None:
             contact_phone=None,
             late_policy={"allow_extension_requests": False, "max_extension_minutes": 0},
         )
-        ensure_membership(db, gov.id, gov_staff.id, "ADMIN")
+        ensure_membership(db, gov.id, gov_admin.id, "ADMIN")
+        ensure_membership(db, gov.id, gov_staff.id, "STAFF")
         d_gdoc = ensure_dept(db, gov.id, "DOC", "Citizen Services", "Hall B, Windows 1–4", "Document, registration & certificate services")
         _, q_gver = ensure_service_and_queue(
             db, d_gdoc.id, "DOC", "Document Verification", "Address and identity verification",
@@ -476,7 +507,8 @@ def main() -> None:
             timezone="Asia/Kolkata",
             contact_phone=None,
         )
-        ensure_membership(db, uni.id, uni_staff.id, "ADMIN")
+        ensure_membership(db, uni.id, uni_admin.id, "ADMIN")
+        ensure_membership(db, uni.id, uni_staff.id, "STAFF")
         d_uacc = ensure_dept(db, uni.id, "ADM", "Student Admin Office", "Admin Block, Ground Floor", "Admissions, fees, verification & certificates")
         _, q_uadm = ensure_service_and_queue(db, d_uacc.id, "ADM", "Admissions", "New student admissions desk", duration=10)
         _, q_ufee = ensure_service_and_queue(db, d_uacc.id, "FEE", "Fee Submission", "Tuition and scholarship fee desk", duration=6)

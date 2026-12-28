@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Camera,
   Check,
   CheckCircle2,
   Clock,
@@ -175,7 +176,7 @@ export function StaffDashboard() {
             >
               {counters.map((c: any) => (
                 <option key={c.id} value={c.id}>
-                  {c.name} ({c.department})
+                  {c.name} ({c.department}){new Set(counters.map((x: any) => x.organization.id)).size > 1 ? ` — ${c.organization.name}` : ""}
                 </option>
               ))}
             </select>
@@ -311,6 +312,44 @@ export function StaffDashboard() {
                         >
                           Verify Code
                         </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const BD = (window as any).BarcodeDetector;
+                            if (!BD || !navigator.mediaDevices?.getUserMedia) {
+                              setBannerError("Camera QR scanning is not supported in this browser. Please enter the check-in code manually.");
+                              return;
+                            }
+                            try {
+                              const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+                              const video = document.createElement("video");
+                              video.srcObject = stream;
+                              await video.play();
+                              const detector = new BD({ formats: ["qr_code"] });
+                              const deadline = Date.now() + 10_000;
+                              let found: string | null = null;
+                              while (Date.now() < deadline && !found) {
+                                const codes = await detector.detect(video);
+                                if (codes?.length && codes[0].rawValue) found = codes[0].rawValue;
+                                else await new Promise((r) => setTimeout(r, 250));
+                              }
+                              stream.getTracks().forEach((t) => t.stop());
+                              if (found) {
+                                runAction.mutate({
+                                  path: `/staff/tokens/${cur.id}/verify-checkin-code`,
+                                  body: { code: found.trim() },
+                                });
+                              } else {
+                                setBannerError("No QR code detected within 10 seconds. Please enter the code manually.");
+                              }
+                            } catch {
+                              setBannerError("Camera permission denied or unavailable. Please enter the check-in code manually.");
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          <Camera className="h-3.5 w-3.5" /> Scan QR
+                        </button>
                       </form>
                     </>
                   )}
@@ -427,7 +466,7 @@ export function StaffDashboard() {
                   disabled={runAction.isPending || activeQueue.status !== "OPEN"}
                   className="inline-flex items-center gap-1 rounded-md bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-600 disabled:opacity-40"
                 >
-                  <Plus className="h-3.5 w-3.5" /> Issue Walk-in
+                  <Plus className="h-3.5 w-3.5" /> Issue Walk-in Token
                 </button>
               </form>
             )}

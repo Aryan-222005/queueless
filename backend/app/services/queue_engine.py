@@ -223,6 +223,7 @@ def join_queue(db: Session, user: User, queue_id: uuid.UUID, idempotency_key: st
            f"You joined {queue.name}. We'll keep your arrival plan updated.", link=f"/token/{token.id}",
            dedupe_key=f"created:{token.id}")
     emit_queue_event(db, queue.id, "token.joined", {"token_number": token.token_number})
+    audit(db, user.id, org.id, "token.issued", "token", token.id, token_number=token.token_number, queue=queue.name)
     after_commit(db, lambda: queue_index.add(token))
     try:
         db.commit()
@@ -248,6 +249,7 @@ def cancel_token(db: Session, user: User, token_id: uuid.UUID) -> Token:
     _record(db, token, previous, user.id, by="customer")
     emit_queue_event(db, token.queue_id, "token.cancelled", _public(token))
     emit_user_event(db, user.id, "token.updated", _public(token))
+    audit(db, user.id, org.id, "token.cancelled", "token", token.id, token_number=token.token_number)
     db.flush()
     maybe_auto_reopen_queue(db, queue, org.timezone)
     after_commit(db, lambda: queue_index.remove(token))
@@ -324,11 +326,14 @@ def call_next(db: Session, staff: User, counter_id: uuid.UUID) -> Token | None:
     previous = apply_transition(token, "CALLED")
     token.assigned_counter_id = counter.id
     _record(db, token, previous, staff.id, counter=counter.counter_name)
-    notify(db, token.user_id, "TOKEN_CALLED", f"{token.token_number}: it's your turn",
-           f"Please proceed to {counter.counter_name}. Grace period: {queue.no_show_grace_period + token.grace_extension_minutes} min.",
-           link=f"/token/{token.id}", dedupe_key=f"called:{token.id}:{int(token.called_at.timestamp())}")
+    if token.user_id:
+        notify(db, token.user_id, "TOKEN_CALLED", f"{token.token_number}: it's your turn",
+               f"Please proceed to {counter.counter_name}. Grace period: {queue.no_show_grace_period + token.grace_extension_minutes} min.",
+               link=f"/token/{token.id}", dedupe_key=f"called:{token.id}:{int(token.called_at.timestamp())}")
     emit_queue_event(db, queue.id, "token.called", _public(token) | {"counter": counter.counter_name})
-    emit_user_event(db, token.user_id, "token.updated", _public(token))
+    if token.user_id:
+        emit_user_event(db, token.user_id, "token.updated", _public(token))
+    audit(db, staff.id, org.id, "token.called", "token", token.id, token_number=token.token_number, counter=counter.counter_name)
     after_commit(db, lambda: queue_index.remove(token))
     grace_s = (queue.no_show_grace_period + token.grace_extension_minutes) * 60
 
@@ -364,7 +369,7 @@ def staff_transition(db: Session, staff: User, token_id: uuid.UUID, target: str)
         if token.user_id:
             notify(db, token.user_id, "SERVICE_COMPLETED", f"{token.token_number} completed",
                    "Thanks for using QueueLess.", link="/history", dedupe_key=f"completed:{token.id}")
-        audit(db, staff.id, org.id, "token.completed", "token", token.id)
+    audit(db, staff.id, org.id, kind, "token", token.id, token_number=token.token_number)
     emit_queue_event(db, queue.id, kind, _public(token))
     if token.user_id:
         emit_user_event(db, token.user_id, "token.updated", _public(token))
@@ -401,6 +406,8 @@ def mark_no_show(db: Session, actor: User | None, token_id: uuid.UUID, *, enforc
         notify(db, token.user_id, "TOKEN_NO_SHOW", f"{token.token_number} marked as no-show",
                "You were not present when called. Ask the desk if you can be recalled.", link=f"/token/{token.id}",
                dedupe_key=f"noshow:{token.id}:{token.recall_count}")
+    audit(db, actor.id if actor else None, org.id, "token.no_show", "token", token.id,
+          token_number=token.token_number, auto=actor is None)
     emit_queue_event(db, queue.id, "token.no_show", _public(token))
     if token.user_id:
         emit_user_event(db, token.user_id, "token.updated", _public(token))

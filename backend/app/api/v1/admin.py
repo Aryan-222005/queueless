@@ -152,9 +152,18 @@ def _dept_in_org(db, org_id, dept_id) -> Department:
 
 @router.get("/orgs")
 def my_orgs(user: CurrentUser, db: DB):
-    rows = db.execute(select(Organization).join(OrganizationMembership)
-                      .where(OrganizationMembership.user_id == user.id, OrganizationMembership.role == "ADMIN")).scalars().all()
-    return {"items": [{"id": str(o.id), "name": o.name, "type": o.organization_type} for o in rows]}
+    rows = db.execute(
+        select(Organization)
+        .join(OrganizationMembership)
+        .where(
+            OrganizationMembership.user_id == user.id,
+            OrganizationMembership.role == "ADMIN",
+            OrganizationMembership.status == "ACTIVE",
+            Organization.status != "SUSPENDED",
+        )
+        .order_by(Organization.name)
+    ).scalars().all()
+    return {"items": [{"id": str(o.id), "name": o.name, "type": o.organization_type, "status": o.status, "is_demo": o.is_demo} for o in rows]}
 
 
 @router.get("/orgs/{org_id}")
