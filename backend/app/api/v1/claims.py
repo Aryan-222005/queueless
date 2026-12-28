@@ -154,7 +154,7 @@ def apply_claim_review(db, claim: VenueClaim, reviewer, decision: str, review_no
             website=claim.website,
             osm_id=claim.osm_id,
             source=claim.source,
-            status="ACTIVE",
+            status="INACTIVE",
             is_demo=False,
             verification_status="VERIFIED",
             submitted_by=claim.submitted_by,

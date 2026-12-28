@@ -757,3 +757,178 @@ def audit_logs(
     return {"total": total, "items": [{"id": a.id, "actor": n or "System", "action": a.action, "resource_type": a.resource_type,
                                        "resource_id": a.resource_id, "metadata": a.audit_metadata, "created_at": a.created_at}
                                       for a, n in rows]}
+
+
+# ---------- operational readiness & Go Live ----------
+def compute_readiness(db, org: Organization) -> dict:
+    """Compute operational readiness checklist and customer-facing status without extra DB tables."""
+    dept_count = db.scalar(
+        select(func.count()).select_from(Department)
+        .where(Department.organization_id == org.id, Department.status == "ACTIVE")
+    ) or 0
+    svc_count = db.scalar(
+        select(func.count()).select_from(Service)
+        .join(Department, Department.id == Service.department_id)
+        .where(Department.organization_id == org.id, Department.status == "ACTIVE", Service.status == "ACTIVE")
+    ) or 0
+    ctr_count = db.scalar(
+        select(func.count()).select_from(ServiceCounter)
+        .join(Department, Department.id == ServiceCounter.department_id)
+        .where(Department.organization_id == org.id, ServiceCounter.status != "ARCHIVED")
+    ) or 0
+    staff_count = db.scalar(
+        select(func.count()).select_from(OrganizationMembership)
+        .where(OrganizationMembership.organization_id == org.id, OrganizationMembership.status == "ACTIVE")
+    ) or 0
+    checks = [
+        {"key": "org_info", "label": "Organization name & category confirmed", "passed": bool(org.name and org.organization_type)},
+        {"key": "address", "label": "Physical address confirmed", "passed": bool(org.physical_address and len(org.physical_address.strip()) >= 8)},
+        {"key": "entrance_pin", "label": "Customer entrance pin confirmed", "passed": org.latitude is not None and org.longitude is not None},
+        {"key": "public_contact", "label": "Public contact phone configured", "passed": bool(org.is_demo or (org.contact_phone and org.contact_phone.strip()))},
+        {"key": "department", "label": "At least one active department", "passed": dept_count >= 1},
+        {"key": "service", "label": "At least one active service & queue", "passed": svc_count >= 1},
+        {"key": "counter", "label": "At least one eligible service counter", "passed": ctr_count >= 1},
+        {"key": "staff", "label": "At least one active staff/admin member", "passed": staff_count >= 1},
+    ]
+    ready = all(c["passed"] for c in checks) and org.verification_status == "VERIFIED" and org.status != "SUSPENDED"
+    if org.status == "SUSPENDED":
+        customer_state = "SUSPENDED"
+    elif org.verification_status != "VERIFIED":
+        customer_state = "PENDING_VERIFICATION"
+    elif org.status == "ACTIVE":
+        customer_state = "VERIFIED_AND_OPERATIONAL"
+    elif ready:
+        customer_state = "READY_TO_GO_LIVE"
+    else:
+        customer_state = "VERIFIED_SETUP_INCOMPLETE"
+    return {
+        "organization_id": str(org.id),
+        "verification_status": org.verification_status,
+        "status": org.status,
+        "is_live": org.verification_status == "VERIFIED" and org.status == "ACTIVE",
+        "ready": ready,
+        "customer_state": customer_state,
+        "checks": checks,
+    }
+
+
+@router.get("/orgs/{org_id}/readiness")
+def get_readiness(org_id: uuid.UUID, user: CurrentUser, db: DB):
+    org = _org(db, user, org_id)
+    return compute_readiness(db, org)
+
+
+@router.post("/orgs/{org_id}/go-live")
+def go_live(org_id: uuid.UUID, user: CurrentUser, db: DB):
+    org = _org(db, user, org_id)
+    if org.status == "SUSPENDED":
+        raise Conflict("Suspended organizations cannot go live.", code="org_suspended")
+    if org.verification_status != "VERIFIED":
+        raise Conflict("Organization must be verified by a platform administrator before going live.", code="org_unverified")
+    report = compute_readiness(db, org)
+    missing = [c["label"] for c in report["checks"] if not c["passed"]]
+    if missing:
+        raise Conflict(f"Complete setup before going live: {', '.join(missing)}.", code="setup_incomplete",
+                       details={"missing": missing})
+    org.status = "ACTIVE"
+    audit(db, user.id, org_id, "organization.went_live", "organization", org_id)
+    _invalidate(db)
+    db.commit()
+    return compute_readiness(db, org)
+
+
+@router.post("/orgs/{org_id}/pause-bookings")
+def pause_bookings(org_id: uuid.UUID, user: CurrentUser, db: DB):
+    org = _org(db, user, org_id)
+    if org.status == "SUSPENDED":
+        raise Conflict("Organization is suspended.", code="org_suspended")
+    org.status = "INACTIVE"
+    audit(db, user.id, org_id, "organization.bookings_paused", "organization", org_id)
+    _invalidate(db)
+    db.commit()
+    return compute_readiness(db, org)
+
+
+# ---------- secure single-use staff invitations (24h TTL, SHA-256 hashed) ----------
+class StaffInviteIn(BaseModel):
+    full_name: str = Field(min_length=2, max_length=120)
+    email: EmailStr
+    role: Literal["STAFF", "ADMIN"] = "STAFF"
+    department_id: uuid.UUID | None = None
+
+
+@router.post("/orgs/{org_id}/invitations", status_code=201)
+def create_invitation(org_id: uuid.UUID, body: StaffInviteIn, user: CurrentUser, db: DB):
+    """Generate a cryptographically secure, 24h, single-use invitation link (manual copy fallback)."""
+    import hashlib
+    import secrets
+    from datetime import UTC, datetime
+
+    from app.infrastructure.redis_client import cache_get, cache_set
+
+    org = _org(db, user, org_id)
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+    invite_id = str(uuid.uuid4())
+    now = datetime.now(UTC)
+    expires_at = (now + timedelta(hours=24)).isoformat()
+    record = {
+        "id": invite_id,
+        "token_hash": token_hash,
+        "organization_id": str(org.id),
+        "organization_name": org.name,
+        "full_name": body.full_name.strip(),
+        "email": body.email.lower(),
+        "role": body.role,
+        "department_id": str(body.department_id) if body.department_id else None,
+        "status": "PENDING",
+        "created_at": now.isoformat(),
+        "expires_at": expires_at,
+        "created_by": str(user.id),
+    }
+    cache_set(f"invite:tok:{token_hash}", record, 86400)
+    index_key = f"invite:org:{org.id}"
+    existing = cache_get(index_key) or []
+    existing.append({k: v for k, v in record.items() if k != "token_hash"})
+    cache_set(index_key, existing[-50:], 86400 * 7)
+    audit(db, user.id, org_id, "staff.invited", "invitation", invite_id, email=body.email.lower(), role=body.role)
+    db.commit()
+    return {
+        "id": invite_id,
+        "email": record["email"],
+        "full_name": record["full_name"],
+        "role": record["role"],
+        "status": "PENDING",
+        "expires_at": expires_at,
+        "invite_path": f"/register?invite={raw_token}",
+        "email_delivery": "manual_copy_fallback",
+    }
+
+
+@router.get("/orgs/{org_id}/invitations")
+def list_invitations(org_id: uuid.UUID, user: CurrentUser, db: DB):
+    from app.infrastructure.redis_client import cache_get
+
+    _org(db, user, org_id)
+    return {"items": cache_get(f"invite:org:{org_id}") or []}
+
+
+@router.delete("/orgs/{org_id}/invitations/{invite_id}")
+def revoke_invitation(org_id: uuid.UUID, invite_id: str, user: CurrentUser, db: DB):
+    from app.infrastructure.redis_client import cache_get, cache_set
+
+    _org(db, user, org_id)
+    index_key = f"invite:org:{org_id}"
+    items = cache_get(index_key) or []
+    found = False
+    for it in items:
+        if it.get("id") == invite_id and it.get("status") == "PENDING":
+            it["status"] = "REVOKED"
+            found = True
+    if not found:
+        raise NotFound("Pending invitation not found.")
+    cache_set(index_key, items, 86400 * 7)
+    audit(db, user.id, org_id, "staff.invitation_revoked", "invitation", invite_id)
+    db.commit()
+    return {"id": invite_id, "status": "REVOKED"}
+

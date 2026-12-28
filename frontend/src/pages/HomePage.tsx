@@ -606,15 +606,16 @@ export function HomePage() {
                     No verified QueueLess partner venues match this filter yet
                   </p>
                   <p className="text-xs text-slate-500">
-                    Browse real OpenStreetMap establishments below, claim your venue, or enable Demo Mode to test live booking.
+                    Explore real OpenStreetMap establishments below, claim your venue, or try all 6 fictional Agra demo organizations (Healthcare, Banking, Government, Utilities, Education &amp; Service Centres).
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => setDemoMode(true)}
-                  className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-amber-700"
                 >
-                  Enable Demo Mode
+                  <FlaskConical className="h-3.5 w-3.5" aria-hidden="true" />
+                  Try Demo Booking
                 </button>
               </div>
             ) : (
